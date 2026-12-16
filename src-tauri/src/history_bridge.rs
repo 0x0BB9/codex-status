@@ -122,8 +122,8 @@ fn scan_rollout(content: &str) -> RolloutScan {
     let mut provider = None;
     let mut removed = 0;
     let mut foreign_tool_ids = false;
-    let mut kept = Vec::new();
-    for line in content.lines() {
+    let mut sanitized = String::with_capacity(content.len());
+    for line in content.split_inclusive('\n') {
         let value = serde_json::from_str::<serde_json::Value>(line).ok();
         if provider.is_none()
             && value
@@ -160,13 +160,20 @@ fn scan_rollout(content: &str) -> RolloutScan {
         });
         if non_portable_response_item {
             removed += 1;
+            // The desktop history index stores byte offsets into this file.
+            // Extend the previous JSON record with legal trailing whitespace so
+            // the next surviving record still begins at its original offset.
+            let newline = sanitized.ends_with('\n');
+            if newline {
+                sanitized.pop();
+            }
+            sanitized.extend(std::iter::repeat_n(' ', line.len()));
+            if newline {
+                sanitized.push('\n');
+            }
         } else {
-            kept.push(line);
+            sanitized.push_str(line);
         }
-    }
-    let mut sanitized = kept.join("\n");
-    if content.ends_with('\n') {
-        sanitized.push('\n');
     }
     RolloutScan {
         provider,
@@ -414,6 +421,11 @@ fn sanitize_cross_provider_history(
                 .map_err(|error| error.to_string())?;
         }
     }
+    if sanitized.len() != content.len()
+        || std::fs::read(&path).map_err(|error| error.to_string())? != content.as_bytes()
+    {
+        return Err("聊天文件已变化，已停止转换，请稍后重试。".into());
+    }
     write_recoverable_replacement(&path, sanitized.as_bytes())?;
     Ok(removed)
 }
@@ -448,6 +460,9 @@ pub fn rewrite_history_request(line: &str) -> String {
 
 #[allow(dead_code)]
 pub fn run() -> Result<i32, Box<dyn std::error::Error>> {
+    if let Some(upstream) = std::env::var_os("STATUS_FLOATER_UPSTREAM_CODEX") {
+        return run_upstream(upstream, std::env::args_os().skip(1).collect());
+    }
     let mut arguments = std::env::args_os().skip(1);
     if arguments.next().as_deref() != Some(std::ffi::OsStr::new("--upstream")) {
         return Err(
@@ -598,6 +613,22 @@ mod tests {
             result["params"]["collaborationMode"]["settings"]["model"],
             "gpt-test"
         );
+    }
+
+    #[test]
+    fn conversion_preserves_desktop_index_offsets() {
+        let first = r#"{"type":"session_meta","payload":{"model_provider":"custom"}}"#;
+        let tool = r#"{"type":"response_item","payload":{"type":"function_call","arguments":"中文"}}"#;
+        let last = r#"{"type":"event_msg","ordinal":42,"payload":{"type":"task_complete"}}"#;
+        for end in ["\n", "\r\n"] {
+            let input = [first, tool, tool, last, tool].join(end) + end;
+            let out = super::scan_rollout(&input).sanitized;
+            assert_eq!(out.len(), input.len());
+            assert_eq!(out.find(last), input.find(last));
+            assert_eq!(out.lines().count(), 2);
+            assert!(out.lines().all(|s| serde_json::from_str::<Value>(s).is_ok()));
+            assert_eq!(super::scan_rollout(&out).sanitized, out);
+        }
     }
 
     #[test]

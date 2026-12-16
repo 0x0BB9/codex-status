@@ -143,10 +143,11 @@ const RESTART_CODEX_CLIENT_AFTER_SWITCH_KEY =
 const APP_THEME_STORAGE_KEY = "codex-status-floater.theme";
 const LAST_RUN_APP_VERSION_KEY = "codex-status-floater.lastRunAppVersion";
 const PENDING_APP_UPDATE_KEY = "codex-status-floater.pendingAppUpdate";
-const CURRENT_RELEASE_VERSION = "0.1.18";
+const CURRENT_RELEASE_VERSION = "0.1.20";
 const CURRENT_RELEASE_NOTES = [
-  "跨服务商续聊只重放可见问答，修复第三方调用 ID导致的 GPT 请求错误。",
-  "悬浮工具显示官方客户端的处理、重试、失败和完成状态。",
+  "编辑 API 连接时可以留空 API Key，直接沿用已保存的凭据，方便只调整模型 ID。",
+  "保存 API 连接后会自动同步模型目录，避免配置里的模型与目录不一致。",
+  "切换连接后会把本次被官方客户端新增归档的聊天自动取消归档，还原侧栏历史。",
 ].join("\n");
 
 function normalizeBridgeStatusMessage(status: DesktopBridgeStatus) {
@@ -2338,7 +2339,11 @@ function App() {
     }
     setIsSavingApiConnection(true);
     setAuthError(null);
-    setApiConnectionMessage("正在将 API Key 保存到系统凭据库...");
+    setApiConnectionMessage(
+      apiConnectionDraft.apiKey.trim()
+        ? "正在将 API Key 保存到系统凭据库..."
+        : "正在沿用已保存的 Key 校验目标模型...",
+    );
     try {
       const registry = await saveApiConnectionProfile(apiConnectionDraft);
       setAuthRegistry(registry);
@@ -2366,7 +2371,7 @@ function App() {
         setApiConnectionMessage("连接测试通过，正在重新加载当前 API 连接...");
         await handleSwitchAccount(savedAccount.account_key);
       } else {
-        setApiConnectionMessage("连接测试通过，API Key 已安全保存。");
+        setApiConnectionMessage("连接测试通过，连接已保存。");
       }
     } catch (error) {
       setAuthError(getErrorMessage(error, "保存 API 连接失败。"));
@@ -2493,13 +2498,42 @@ function App() {
       );
       await refreshSnapshot({ apiConnection: targetIsApi });
 
+      // 切换会把另一服务商的聊天归档，这里把它们还原回切换前的归档状态。
+      const restoreNewlyArchivedHistory = async (entries: HistoryEntry[]) => {
+        const activeClient = clientRef.current;
+        if (!activeClient?.isConnected()) return 0;
+        let restored = 0;
+        for (const entry of entries) {
+          try {
+            await activeClient.request("thread/unarchive", { threadId: entry.thread.id });
+            restored += 1;
+          } catch {
+            // 单条失败不阻断其余记录，最终以复核结果呈现。
+          }
+        }
+        return restored;
+      };
+
       // A visibility change is not an authentication failure: report it without marking the account invalid.
       const verifyHistory = async (phase: string, stopOnMissing = false) => {
         try {
-          const after = await listThreadHistory(client);
-          const changes = compareThreadHistory(previousHistory, after);
+          let after = await listThreadHistory(client);
+          let changes = compareThreadHistory(previousHistory, after);
+          let restoreNote = "";
+          if (changes.newlyArchived.length) {
+            const restored = await restoreNewlyArchivedHistory(changes.newlyArchived);
+            if (restored > 0) {
+              after = await listThreadHistory(client);
+              changes = compareThreadHistory(previousHistory, after);
+              restoreNote = `已自动取消归档 ${restored} 条聊天。`;
+            }
+          }
           if (changes.missing.length || changes.newlyArchived.length || changes.providerChanged.length) {
-            setHistoryNotice(`${phase}：${describeHistoryChanges(previousHistory, after)} 备份：${backup.directory}`);
+            setHistoryNotice(
+              `${phase}：${describeHistoryChanges(previousHistory, after)}${restoreNote} 备份：${backup.directory}`,
+            );
+          } else if (restoreNote) {
+            setHistoryNotice(`${phase}：${restoreNote}备份：${backup.directory}`);
           }
           if (stopOnMissing && (changes.missing.length || changes.providerChanged.length)) {
             throw new HistoryVerificationError(`历史检查未通过，已停止继续切换：${describeHistoryChanges(previousHistory, after)} 备份：${backup.directory}`);
@@ -3441,7 +3475,7 @@ function App() {
                     autoComplete="off"
                     placeholder={
                       apiConnectionDraft.profileId
-                        ? "输入新 Key 以更新凭据"
+                        ? "留空表示沿用已保存的 Key"
                         : "仅保存到系统凭据库"
                     }
                     type="password"
@@ -3455,6 +3489,11 @@ function App() {
                   />
                 </label>
               </div>
+              {apiConnectionDraft.profileId ? (
+                <p className="hint">
+                  只调整模型 ID 或名称时 API Key 可以留空，保存后会自动刷新模型目录并重新加载当前连接。
+                </p>
+              ) : null}
               <div className="action-row api-connection-actions">
                 <button
                   className="primary"
@@ -3464,7 +3503,7 @@ function App() {
                     !apiConnectionDraft.label.trim() ||
                     !apiConnectionDraft.baseUrl.trim() ||
                     !apiConnectionDraft.model.trim() ||
-                    !apiConnectionDraft.apiKey.trim()
+                    (!apiConnectionDraft.profileId && !apiConnectionDraft.apiKey.trim())
                   }
                   onClick={() => void handleSaveApiConnection()}
                 >
@@ -3670,7 +3709,7 @@ function App() {
                             setIsApiConnectionFormOpen(true);
                           }}
                         >
-                          更新 Key
+                          编辑连接
                         </button>
                       ) : null}
                       {isInvalid ? (
@@ -3702,7 +3741,7 @@ function App() {
                             }
                           }}
                         >
-                          {isApiConnectionAccount(authAccount) ? "更新 Key" : "重新登录"}
+                          {isApiConnectionAccount(authAccount) ? "编辑连接" : "重新登录"}
                         </button>
                       ) : null}
                       {!isActiveAccount && isConfirmingDelete ? (

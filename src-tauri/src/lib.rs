@@ -22,13 +22,8 @@ use tauri::{
 };
 use tauri_plugin_global_shortcut::ShortcutState;
 use toml_edit::{value, DocumentMut, Item, Table};
+#[cfg(test)]
 mod history_bridge;
-
-pub fn run_history_bridge_if_requested() -> Option<Result<i32, Box<dyn std::error::Error>>> {
-    std::env::var_os("STATUS_FLOATER_UPSTREAM_CODEX").map(|upstream| {
-        history_bridge::run_upstream(upstream, std::env::args_os().skip(1).collect())
-    })
-}
 
 const MAIN_WINDOW_LABEL: &str = "main";
 #[cfg(target_os = "macos")]
@@ -731,6 +726,23 @@ fn active_account_is_api(registry: &StoredCodexRegistry) -> bool {
         .is_some_and(is_api_connection)
 }
 
+fn config_selects_api_connection(
+    content: Option<&[u8]>,
+    registry: &StoredCodexRegistry,
+) -> Option<bool> {
+    let content = content?;
+    let document = String::from_utf8_lossy(content)
+        .parse::<DocumentMut>()
+        .ok()?;
+    let provider_id = document.get("model_provider").and_then(Item::as_str);
+    Some(provider_id.is_some_and(|provider_id| {
+        provider_id.starts_with(API_PROVIDER_PREFIX)
+            || registry.accounts.iter().any(|account| {
+                is_api_connection(account) && account.provider_id.as_deref() == Some(provider_id)
+            })
+    }))
+}
+
 fn api_secret_entry(secret_id: &str) -> Result<keyring::Entry, String> {
     keyring::Entry::new(API_KEYRING_SERVICE, secret_id)
         .map_err(|_| "无法访问系统凭据库。".to_string())
@@ -770,7 +782,9 @@ fn normalize_api_connection_params(
     }
 
     let api_key = params.api_key.trim().to_string();
-    if api_key.len() < 8 || api_key.len() > 4096 || api_key.chars().any(char::is_whitespace) {
+    if !api_key.is_empty()
+        && (api_key.len() < 8 || api_key.len() > 4096 || api_key.chars().any(char::is_whitespace))
+    {
         return Err("API Key 格式不正确。".to_string());
     }
 
@@ -876,6 +890,40 @@ fn configure_api_provider(
     Ok(document.to_string())
 }
 
+fn remove_legacy_bridge_override(document: &mut DocumentMut, root: &Path) -> bool {
+    let Some(env) = document
+        .get_mut("mcp_servers")
+        .and_then(|item| item.get_mut("node_repl"))
+        .and_then(|item| item.get_mut("env"))
+        .and_then(Item::as_table_like_mut)
+    else {
+        return false;
+    };
+    let Some(path) = env
+        .get("CODEX_CLI_PATH")
+        .and_then(Item::as_str)
+        .map(Path::new)
+    else {
+        return false;
+    };
+    let Some(dir) = path.parent() else {
+        return false;
+    };
+    let owned = dir.parent() == Some(root)
+        && dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        && matches!(
+            path.file_name().and_then(|s| s.to_str()),
+            Some("codex-history-bridge" | "codex-history-bridge.exe")
+        );
+    if owned {
+        env.remove("CODEX_CLI_PATH");
+    }
+    owned
+}
+
 fn retain_saved_provider_definitions(
     content: &str,
     registry: &StoredCodexRegistry,
@@ -883,6 +931,7 @@ fn retain_saved_provider_definitions(
     let mut document = content
         .parse::<DocumentMut>()
         .map_err(|error| format!("Invalid Codex config TOML: {error}"))?;
+    remove_legacy_bridge_override(&mut document, &floater_state_dir()?.join("runtime-bridges"));
     for account in registry
         .accounts
         .iter()
@@ -936,6 +985,18 @@ fn write_history_route(content: &str, connection_key: Option<&str>) -> Result<()
 
 #[tauri::command]
 fn ensure_history_provider_definitions() -> Result<bool, String> {
+    let snapshot = chatgpt_config_snapshot_path()?;
+    if let Ok(original) = fs::read_to_string(&snapshot) {
+        if let Ok(mut doc) = original.parse::<DocumentMut>() {
+            if remove_legacy_bridge_override(
+                &mut doc,
+                &floater_state_dir()?.join("runtime-bridges"),
+            ) && fs::read_to_string(&snapshot).ok().as_ref() == Some(&original)
+            {
+                write_private_file(&snapshot, doc.to_string().as_bytes())?;
+            }
+        }
+    }
     let path = codex_config_path()?;
     if !path.exists() {
         return Ok(false);
@@ -1549,14 +1610,6 @@ async fn save_api_connection_profile(
     params: SaveApiConnectionParams,
 ) -> Result<StoredCodexRegistry, String> {
     let (params, generated_profile_id) = normalize_api_connection_params(params)?;
-    let test_result =
-        test_api_connection_values(&params.base_url, &params.model, &params.api_key).await?;
-    if !test_result.model_found {
-        return Err(format!(
-            "连接正常并读取到 {} 个模型，但没有找到目标模型 {}。",
-            test_result.model_count, params.model
-        ));
-    }
     let mut registry = read_registry()?;
     let existing_index = if let Some(profile_id) = params.profile_id.as_deref() {
         let index = registry
@@ -1575,20 +1628,40 @@ async fn save_api_connection_profile(
                 && account.workspace_id.as_deref() == params.workspace_id.as_deref()
         })
     };
-    let account_key = existing_index
-        .map(|index| registry.accounts[index].account_key.clone())
-        .unwrap_or(generated_profile_id);
-    let secret_id = existing_index
-        .and_then(|index| registry.accounts[index].secret_id.clone())
+    let existing_account = existing_index.map(|index| registry.accounts[index].clone());
+    let account_key = existing_account
+        .as_ref()
+        .map(|account| account.account_key.clone())
+        .unwrap_or_else(|| generated_profile_id.clone());
+    let secret_id = existing_account
+        .as_ref()
+        .and_then(|account| account.secret_id.clone())
         .unwrap_or_else(|| account_key.clone());
-    let provider_id = existing_index
-        .and_then(|index| registry.accounts[index].provider_id.clone())
+    let provider_id = existing_account
+        .as_ref()
+        .and_then(|account| account.provider_id.clone())
         .unwrap_or_else(|| format!("{API_PROVIDER_PREFIX}{}", &stable_hash(&account_key)[..12]));
+    // 留空表示沿用系统凭据库中已保存的 Key，方便只调整模型 ID 或连接名称。
+    let api_key = if params.api_key.is_empty() {
+        let stored_secret_id = existing_account
+            .as_ref()
+            .and_then(|account| account.secret_id.clone())
+            .ok_or_else(|| "请输入 API Key。".to_string())?;
+        read_api_secret(&stored_secret_id)?
+    } else {
+        params.api_key.clone()
+    };
+    let test_result = test_api_connection_values(&params.base_url, &params.model, &api_key).await?;
+    if !test_result.model_found {
+        return Err(format!(
+            "连接正常并读取到 {} 个模型，但没有找到目标模型 {}。",
+            test_result.model_count, params.model
+        ));
+    }
     let previous_secret = read_api_secret(&secret_id).ok();
-    store_api_secret(&secret_id, &params.api_key)?;
+    store_api_secret(&secret_id, &api_key)?;
 
-    let key_suffix = params
-        .api_key
+    let key_suffix = api_key
         .chars()
         .rev()
         .take(4)
@@ -1596,7 +1669,6 @@ async fn save_api_connection_profile(
         .chars()
         .rev()
         .collect::<String>();
-    let previous = existing_index.map(|index| registry.accounts[index].clone());
     let now = now_unix_seconds();
     let account = StoredCodexAccount {
         account_key: account_key.clone(),
@@ -1612,16 +1684,18 @@ async fn save_api_connection_profile(
         workspace_id: params.workspace_id,
         key_hint: Some(format!("...{key_suffix}")),
         secret_id: Some(secret_id.clone()),
-        created_at: previous
+        created_at: existing_account
             .as_ref()
             .and_then(|account| account.created_at)
             .or(Some(now)),
-        last_used_at: previous.as_ref().and_then(|account| account.last_used_at),
+        last_used_at: existing_account
+            .as_ref()
+            .and_then(|account| account.last_used_at),
         invalid_at: None,
         invalid_reason: None,
         ..StoredCodexAccount::default()
     };
-    upsert_account(&mut registry, account);
+    upsert_account(&mut registry, account.clone());
     registry.schema_version = Some(registry.schema_version.unwrap_or(5).max(5));
 
     if let Err(error) = write_registry(&registry) {
@@ -1631,6 +1705,8 @@ async fn save_api_connection_profile(
         };
         return Err(error);
     }
+    // 同步刷新模型目录，避免配置里的模型与目录 slug 不一致。
+    let _ = write_api_model_catalog(&account);
 
     Ok(registry)
 }
@@ -1792,6 +1868,44 @@ fn sync_active_account_snapshot(registry: &mut StoredCodexRegistry) -> Result<()
     Ok(())
 }
 
+const MAX_APP_ERROR_LOG_BYTES: usize = 64 * 1024;
+
+fn format_app_error_entry(scope: &str, message: &str, timestamp_ms: i64) -> String {
+    let scope = scope.trim().chars().take(80).collect::<String>();
+    let scope = if scope.is_empty() {
+        "unknown".to_string()
+    } else {
+        scope
+    };
+    let message = message.trim().chars().take(8000).collect::<String>();
+    format!(
+        "{timestamp_ms}\t[{scope}]\t{}\n",
+        message.replace('\n', " | ")
+    )
+}
+
+/// 前端渲染失败时把原因写到本机日志，便于事后排查空白窗口。
+#[tauri::command]
+fn log_app_error(scope: String, message: String) -> Result<(), String> {
+    let entry = format_app_error_entry(&scope, &message, now_unix_millis());
+    if entry.trim().is_empty() {
+        return Ok(());
+    }
+    let path = floater_state_dir()?.join("app-errors.log");
+    let mut content = fs::read(&path).unwrap_or_default();
+    if content.len() > MAX_APP_ERROR_LOG_BYTES {
+        let cut = content.len() - MAX_APP_ERROR_LOG_BYTES;
+        let start = content[cut..]
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map(|offset| cut + offset + 1)
+            .unwrap_or(cut);
+        content = content.split_off(start);
+    }
+    content.extend_from_slice(entry.as_bytes());
+    write_private_file(&path, &content)
+}
+
 #[tauri::command]
 fn switch_local_codex_account(account_key: String) -> Result<AccountSwitchResult, String> {
     let mut registry = read_registry()?;
@@ -1802,13 +1916,17 @@ fn switch_local_codex_account(account_key: String) -> Result<AccountSwitchResult
         .position(|account| account.account_key == account_key)
         .ok_or_else(|| "Account is not saved in the local registry.".to_string())?;
     let target_account = registry.accounts[account_index].clone();
-    let current_is_api = active_account_is_api(&registry);
+    let registry_current_is_api = active_account_is_api(&registry);
     sync_active_account_snapshot(&mut registry)?;
 
     let auth_path = active_auth_path()?;
     let config_path = codex_config_path()?;
     let previous_auth = fs::read(&auth_path).ok();
     let previous_config = fs::read(&config_path).ok();
+    // config.toml is the runtime source of truth. The registry may already point
+    // at ChatGPT when a previous switch stopped after only part of the state changed.
+    let current_is_api = config_selects_api_connection(previous_config.as_deref(), &registry)
+        .unwrap_or(registry_current_is_api);
     let route_path = floater_state_dir()?.join("active-history-route.json");
     let previous_route = fs::read(&route_path).ok();
     let backup_path = backup_connection_state(current_is_api)?;
@@ -1946,10 +2064,18 @@ fn prepare_desktop_history_bridge() -> Result<Option<DesktopHistoryBridge>, Stri
             .map_err(|error| format!("读取当前模型配置失败：{error}"))?,
         read_registry()?.active_account_key.as_deref(),
     )?;
-    let executable = std::env::current_exe().map_err(|error| error.to_string())?;
+    let executable = std::env::current_exe()
+        .map_err(|error| error.to_string())?
+        .with_file_name(format!(
+            "codex-history-bridge{}",
+            std::env::consts::EXE_SUFFIX
+        ));
+    if !executable.is_file() {
+        return Err("缺少独立历史桥接程序，请重新安装浮窗。".into());
+    }
     let metadata = fs::metadata(&executable).map_err(|error| error.to_string())?;
     let identity = stable_hash(&format!(
-        "{}:{}:{:?}",
+        "headless:{}:{}:{:?}",
         env!("CARGO_PKG_VERSION"),
         metadata.len(),
         metadata.modified().ok()
@@ -2271,6 +2397,9 @@ fn set_thread_board_metadata(
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+            show_main_window(app);
+        }))
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_shortcut(GLOBAL_SHORTCUT)
@@ -2316,6 +2445,7 @@ pub fn run() {
             read_desktop_bridge_status,
             read_codex_reset_credits,
             list_thread_board_metadata,
+            log_app_error,
             export_thread_history,
             backup_thread_history,
             set_thread_board_metadata
@@ -2377,6 +2507,24 @@ mod tests {
     }
 
     #[test]
+    fn removes_only_managed_node_bridge_paths() {
+        let root = std::path::Path::new("/local/runtime-bridges");
+        for (dir, name, owned) in [
+            ("0123456789abcdef", "codex-history-bridge", true),
+            ("0123456789abcdef", "codex-history-bridge.exe", true),
+            ("custom", "codex-history-bridge", false),
+            ("0123456789abcdef", "codex", false),
+        ] {
+            let text = format!("[mcp_servers.node_repl.env]\nCODEX_CLI_PATH = '/local/runtime-bridges/{dir}/{name}'\nOTHER = 'keep'\n");
+            let mut doc = text.parse::<toml_edit::DocumentMut>().unwrap();
+            assert_eq!(super::remove_legacy_bridge_override(&mut doc, root), owned);
+            assert!(!super::remove_legacy_bridge_override(&mut doc, root));
+            assert_eq!(doc.to_string().contains("CODEX_CLI_PATH"), !owned);
+            assert!(doc.to_string().contains("OTHER = 'keep'"));
+        }
+    }
+
+    #[test]
     fn history_paths_reject_credentials_and_traversal() {
         use super::{history_source_path, validate_history_id};
         use std::fs;
@@ -2412,7 +2560,8 @@ mod tests {
     #[cfg(target_os = "macos")]
     use super::macos_app_bundle_from_executable;
     use super::{
-        build_api_model_catalog, configure_api_provider, configure_file_auth_credentials_store,
+        active_account_is_api, build_api_model_catalog, config_selects_api_connection,
+        configure_api_provider, configure_file_auth_credentials_store,
         normalize_api_connection_params, parse_reset_credits, redact_api_provider_secrets,
         remove_inactive_account, reset_credits_auth, set_account_invalid_state,
         SaveApiConnectionParams, StoredCodexAccount, StoredCodexRegistry,
@@ -2556,6 +2705,35 @@ mod tests {
     }
 
     #[test]
+    fn api_connection_params_allow_reusing_the_saved_key() {
+        let (params, _) = normalize_api_connection_params(SaveApiConnectionParams {
+            profile_id: Some("api-profile::existing".to_string()),
+            label: "DeepSeek".to_string(),
+            api_key: "   ".to_string(),
+            base_url: "https://example.com/compatible-mode/v1".to_string(),
+            model: "deepseek-v4.1-flash-1017".to_string(),
+            workspace_name: None,
+            workspace_id: None,
+        })
+        .expect("blank api key should be accepted so the saved one can be reused");
+
+        assert!(params.api_key.is_empty());
+        assert_eq!(params.model, "deepseek-v4.1-flash-1017");
+
+        let too_short = normalize_api_connection_params(SaveApiConnectionParams {
+            profile_id: Some("api-profile::existing".to_string()),
+            label: "DeepSeek".to_string(),
+            api_key: "short".to_string(),
+            base_url: "https://example.com/compatible-mode/v1".to_string(),
+            model: "deepseek-v4.1-flash".to_string(),
+            workspace_name: None,
+            workspace_id: None,
+        });
+
+        assert!(too_short.is_err());
+    }
+
+    #[test]
     fn rejects_insecure_api_base_url() {
         let result = normalize_api_connection_params(SaveApiConnectionParams {
             profile_id: None,
@@ -2650,6 +2828,44 @@ mod tests {
             .expect("invalid state should clear");
         assert_eq!(registry.accounts[0].invalid_at, None);
         assert_eq!(registry.accounts[0].invalid_reason, None);
+    }
+
+    #[test]
+    fn runtime_config_wins_when_registry_and_provider_route_disagree() {
+        let registry = StoredCodexRegistry {
+            active_account_key: Some("chatgpt".to_string()),
+            accounts: vec![
+                StoredCodexAccount {
+                    account_key: "chatgpt".to_string(),
+                    connection_kind: Some("chatgpt".to_string()),
+                    ..StoredCodexAccount::default()
+                },
+                StoredCodexAccount {
+                    account_key: "api".to_string(),
+                    connection_kind: Some("api".to_string()),
+                    provider_id: Some("status_floater_api_fixture".to_string()),
+                    ..StoredCodexAccount::default()
+                },
+            ],
+            ..StoredCodexRegistry::default()
+        };
+
+        assert!(!active_account_is_api(&registry));
+        assert_eq!(
+            config_selects_api_connection(
+                Some(b"model = \"deepseek\"\nmodel_provider = \"status_floater_api_fixture\"\n"),
+                &registry,
+            ),
+            Some(true),
+        );
+        assert_eq!(
+            config_selects_api_connection(Some(b"model = \"gpt-6.1-sol\"\n"), &registry),
+            Some(false),
+        );
+        assert_eq!(
+            config_selects_api_connection(Some(b"not valid toml ="), &registry),
+            None,
+        );
     }
 
     #[cfg(target_os = "macos")]

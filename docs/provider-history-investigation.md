@@ -50,10 +50,10 @@ GPT / API 切换完成后，原聊天应能在官方客户端正常显示、打�
 cargo test --offline --manifest-path src-tauri/Cargo.toml --features history-bridge-prototype --bin codex-history-bridge
 cargo build --offline --manifest-path src-tauri/Cargo.toml --features history-bridge-prototype --bin codex-history-bridge
 node scripts/check-provider-history.mjs --bridge <built-bridge> --follow-current <codex-binary>
-node scripts/check-provider-history.mjs --bridge <built-app-executable> --embedded-bridge --follow-current <codex-binary>
+node scripts/check-provider-history.mjs --bridge <built-bridge> --embedded-bridge --follow-current <codex-binary>
 ```
 
-仍需验收：从浮窗重启官方客户端后，旧 DeepSeek 聊天在官方列表可见、能打开，并用当前 GPT 连接回答。Windows 必须单独验证，不能以 Mac 的协议测试代替。工具不能保证阻止客户端发出归档操作，也不自动取消归档。
+仍需验收：从浮窗重启官方客户端后，旧 DeepSeek 聊天在官方列表可见、能打开，并用当前 GPT 连接回答。Windows 必须单独验证，不能以 Mac 的协议测试代替。工具不能阻止客户端发出归档操作，但会在切换复核时自动取消本次新增的归档，把它们还原回切换前的状态。
 
 ## 复测工具
 

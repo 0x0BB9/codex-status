@@ -47,6 +47,6 @@ export function describeHistoryChanges(before: HistoryEntry[], after: HistoryEnt
     changes.providerChanged.length ? `${changes.providerChanged.length} 条记录的服务商发生变化` : "",
   ].filter(Boolean);
   return details.length
-    ? `${details.join("；")}。可通过“找回记录”检查，本工具未自动改写归档状态。`
+    ? `${details.join("；")}。新增归档会在切换时自动取消，也可通过“找回记录”手动处理。`
     : `已按 ID 核对 ${before.length} 条历史记录，均可查询，服务商与归档状态未发现上述异常。`;
 }

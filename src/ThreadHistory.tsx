@@ -22,6 +22,7 @@ export function ThreadHistory({ client, busy, providerNames, onRestored, onBusyC
   const [error, setError] = useState("");
   const [selected, setSelected] = useState<Thread | null>(null);
   const [confirmRestore, setConfirmRestore] = useState<string | null>(null);
+  const [confirmRestoreAll, setConfirmRestoreAll] = useState(false);
   const generation = useRef(0);
   const operation = useRef(false);
 
@@ -31,6 +32,7 @@ export function ThreadHistory({ client, busy, providerNames, onRestored, onBusyC
     setEntries([]);
     setSelected(null);
     setConfirmRestore(null);
+    setConfirmRestoreAll(false);
     setWorking(false);
     setMessage("");
     setError("");
@@ -72,7 +74,25 @@ export function ThreadHistory({ client, busy, providerNames, onRestored, onBusyC
       <select aria-label="历史归档状态" value={scope} onChange={(event) => { setScope(event.target.value); setLimit(40); }}>
         <option value="all">全部历史</option><option value="active">未归档</option><option value="archived">已归档</option>
       </select>
+      <button type="button" disabled={busy || working || !entries.some((entry) => entry.archived)}
+        onClick={() => setConfirmRestoreAll(true)}>全部取消归档</button>
     </div>
+    {confirmRestoreAll && <div className="action-row">
+      <span>确认把 {entries.filter((entry) => entry.archived).length} 条已归档记录恢复到未归档列表？</span>
+      <button type="button" disabled={busy || working} onClick={() => void run(async () => {
+        const targets = entries.filter((entry) => entry.archived);
+        let restored = 0;
+        for (const entry of targets) {
+          try { await client.request("thread/unarchive", { threadId: entry.thread.id }); restored += 1; }
+          catch { /* 单条失败不阻断其余记录 */ }
+        }
+        setConfirmRestoreAll(false);
+        setEntries(await listThreadHistory(client));
+        onRestored();
+        setMessage(`已取消归档 ${restored} 条记录。服务商筛选仍可能影响官方客户端中的可见性。`);
+      })}>确认恢复</button>
+      <button type="button" onClick={() => setConfirmRestoreAll(false)}>取消</button>
+    </div>}
     {message && <p role="status" className="section-note">{message}</p>}
     {error && <p role="alert" className="error-text">{error}</p>}
     <div className="thread-list">
