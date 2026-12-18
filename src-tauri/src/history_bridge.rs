@@ -96,91 +96,38 @@ fn find_thread_rollout(root: &Path, thread_id: &str, depth: usize) -> Option<Pat
     None
 }
 
-struct RolloutScan {
-    provider: Option<String>,
-    sanitized: String,
-    removed: usize,
-    foreign_tool_ids: bool,
-}
-
-// Third-party providers reuse the OpenAI wire format but emit `msg_`/`fco_` ids
-// on tool and reasoning items. OpenAI's Responses API rejects those on resume,
-// so detect them from the item content instead of trusting the recorded
-// provider. That keeps a thread whose `session_meta` still says `openai` but
-// whose tail was written by a compatible-mode provider from breaking GPT.
 fn has_foreign_tool_ids(payload: &serde_json::Value) -> bool {
-    if payload.get("type").and_then(|value| value.as_str()) == Some("message") {
+    if !matches!(
+        payload.get("type").and_then(|v| v.as_str()),
+        Some("function_call" | "reasoning")
+    ) {
         return false;
     }
     payload
         .get("id")
         .and_then(|value| value.as_str())
-        .is_some_and(|id| id.starts_with("msg_") || id.starts_with("fco_"))
+        .is_some_and(|id| id.starts_with("msg_"))
 }
 
-fn scan_rollout(content: &str) -> RolloutScan {
-    let mut provider = None;
-    let mut removed = 0;
-    let mut foreign_tool_ids = false;
-    let mut sanitized = String::with_capacity(content.len());
-    for line in content.split_inclusive('\n') {
-        let value = serde_json::from_str::<serde_json::Value>(line).ok();
-        if provider.is_none()
-            && value
-                .as_ref()
-                .and_then(|value| value.get("type"))
-                .and_then(|value| value.as_str())
-                == Some("session_meta")
+// Codex can keep an open writer across repeated resume calls. Never replace its file.
+fn validate_route(content: &str, provider: &str) -> Result<(), String> {
+    for line in content.lines() {
+        let Ok(row) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let payload = &row["payload"];
+        if row["type"] == "session_meta"
+            && payload["model_provider"]
+                .as_str()
+                .is_some_and(|p| p != provider)
         {
-            provider = value
-                .as_ref()
-                .and_then(|value| value.get("payload"))
-                .and_then(|value| value.get("model_provider"))
-                .and_then(|value| value.as_str())
-                .map(str::to_owned);
+            return Err("此聊天来自其他服务商，请切回原连接或新建聊天。".into());
         }
-        let payload = value
-            .as_ref()
-            .filter(|value| {
-                value.get("type").and_then(|value| value.as_str()) == Some("response_item")
-            })
-            .and_then(|value| value.get("payload"));
-        if payload.is_some_and(has_foreign_tool_ids) {
-            foreign_tool_ids = true;
-        }
-        let non_portable_response_item = payload.is_some_and(|payload| {
-            payload.get("type").and_then(|value| value.as_str()) != Some("message")
-                || !matches!(
-                    payload.get("role").and_then(|value| value.as_str()),
-                    Some("user" | "assistant")
-                )
-        }) || value.as_ref().is_some_and(|value| {
-            value.get("type").and_then(|value| value.as_str()) == Some("response_item")
-                && value.get("payload").is_none()
-        });
-        if non_portable_response_item {
-            removed += 1;
-            // The desktop history index stores byte offsets into this file.
-            // Extend the previous JSON record with legal trailing whitespace so
-            // the next surviving record still begins at its original offset.
-            let newline = sanitized.ends_with('\n');
-            if newline {
-                sanitized.pop();
-            }
-            sanitized.extend(std::iter::repeat_n(' ', line.len()));
-            if newline {
-                sanitized.push('\n');
-            }
-        } else {
-            sanitized.push_str(line);
+        if provider == "openai" && row["type"] == "response_item" && has_foreign_tool_ids(payload) {
+            return Err("旧聊天包含不兼容的工具记录，请使用原连接或新建聊天。".into());
         }
     }
-    RolloutScan {
-        provider,
-        sanitized,
-        removed,
-        foreign_tool_ids,
-    }
+    Ok(())
 }
 
 fn now_unix_millis() -> u128 {
@@ -220,7 +167,7 @@ fn request_bridge_status(line: &str) -> Option<serde_json::Value> {
     Some(serde_json::json!({
         "state": state,
         "threadId": params.get("threadId").and_then(|value| value.as_str()),
-        "message": if state == "preparing" { "正在转换旧聊天并准备当前连接。" } else { "请求已发送，正在等待模型响应。" },
+        "message": if state == "preparing" { "正在只读检查聊天兼容性。" } else { "请求已发送，正在等待模型响应。" },
         "updatedAtMs": now_unix_millis(),
     }))
 }
@@ -333,43 +280,9 @@ fn server_bridge_status(
     }
 }
 
-fn write_recoverable_replacement(path: &Path, content: &[u8]) -> Result<(), String> {
-    let parent = path.parent().ok_or("聊天文件路径无效。")?;
-    let temporary = parent.join(format!(
-        ".status-floater-sanitized-{}-{}.tmp",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis()
-    ));
-    let displaced = parent.join(format!(
-        ".status-floater-original-{}-{}.tmp",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis()
-    ));
-    std::fs::write(&temporary, content).map_err(|error| error.to_string())?;
-    if let Ok(metadata) = std::fs::metadata(path) {
-        let _ = std::fs::set_permissions(&temporary, metadata.permissions());
-    }
-    std::fs::rename(path, &displaced).map_err(|error| error.to_string())?;
-    if let Err(error) = std::fs::rename(&temporary, path) {
-        let _ = std::fs::rename(&displaced, path);
-        let _ = std::fs::remove_file(&temporary);
-        return Err(error.to_string());
-    }
-    std::fs::remove_file(displaced).map_err(|error| error.to_string())
-}
-
-fn sanitize_cross_provider_history(
-    line: &str,
-    route: &ActiveHistoryRoute,
-) -> Result<usize, String> {
+fn check_history_route(line: &str, route: &ActiveHistoryRoute) -> Result<(), String> {
     let Some(thread_id) = request_thread_id(line) else {
-        return Ok(0);
+        return Ok(());
     };
     let home = std::env::var_os("CODEX_HOME")
         .map(PathBuf::from)
@@ -392,42 +305,7 @@ fn sanitize_cross_provider_history(
         return Err("聊天文件不在允许的数据目录内。".into());
     }
     let content = std::fs::read_to_string(&path).map_err(|error| error.to_string())?;
-    let scan = scan_rollout(&content);
-    let same_provider = scan.provider.as_deref() == Some(route.model_provider.as_str());
-    // A thread that still records the target provider can nevertheless carry
-    // foreign tool/reasoning ids from a compatible-mode provider, so only skip
-    // when the provider matches *and* the content is actually portable.
-    if scan.removed == 0 || (same_provider && !scan.foreign_tool_ids) {
-        return Ok(0);
-    }
-    let sanitized = scan.sanitized;
-    let removed = scan.removed;
-
-    let backup_dir = home.join("status-floater/history-compat-backups");
-    std::fs::create_dir_all(&backup_dir).map_err(|error| error.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&backup_dir, std::fs::Permissions::from_mode(0o700))
-            .map_err(|error| error.to_string())?;
-    }
-    let backup = backup_dir.join(format!("{thread_id}.before-cross-provider.jsonl"));
-    if !backup.exists() {
-        std::fs::write(&backup, content.as_bytes()).map_err(|error| error.to_string())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&backup, std::fs::Permissions::from_mode(0o600))
-                .map_err(|error| error.to_string())?;
-        }
-    }
-    if sanitized.len() != content.len()
-        || std::fs::read(&path).map_err(|error| error.to_string())? != content.as_bytes()
-    {
-        return Err("聊天文件已变化，已停止转换，请稍后重试。".into());
-    }
-    write_recoverable_replacement(&path, sanitized.as_bytes())?;
-    Ok(removed)
+    validate_route(&content, &route.model_provider)
 }
 
 // Only rewrite the implicit provider filter. Keep explicit filters and all other RPCs intact.
@@ -553,7 +431,7 @@ pub fn run_upstream(
                     }
                     continue;
                 };
-                if let Err(error) = sanitize_cross_provider_history(&line, &route) {
+                if let Err(error) = check_history_route(&line, &route) {
                     if let Some(id) = serde_json::from_str::<serde_json::Value>(&line)
                         .ok()
                         .and_then(|value| value.get("id").cloned())
@@ -561,7 +439,7 @@ pub fn run_upstream(
                         let _ = writeln!(
                             io::stdout().lock(),
                             "{}",
-                            serde_json::json!({"id":id,"error":{"code":-32603,"message":format!("旧聊天兼容转换失败，未继续打开：{error}")}})
+                            serde_json::json!({"id":id,"error":{"code":-32603,"message":error}})
                         );
                     }
                     continue;
@@ -616,96 +494,15 @@ mod tests {
     }
 
     #[test]
-    fn conversion_preserves_desktop_index_offsets() {
-        let first = r#"{"type":"session_meta","payload":{"model_provider":"custom"}}"#;
-        let tool = r#"{"type":"response_item","payload":{"type":"function_call","arguments":"中文"}}"#;
-        let last = r#"{"type":"event_msg","ordinal":42,"payload":{"type":"task_complete"}}"#;
-        for end in ["\n", "\r\n"] {
-            let input = [first, tool, tool, last, tool].join(end) + end;
-            let out = super::scan_rollout(&input).sanitized;
-            assert_eq!(out.len(), input.len());
-            assert_eq!(out.find(last), input.find(last));
-            assert_eq!(out.lines().count(), 2);
-            assert!(out.lines().all(|s| serde_json::from_str::<Value>(s).is_ok()));
-            assert_eq!(super::scan_rollout(&out).sanitized, out);
-        }
-    }
-
-    #[test]
-    fn cross_provider_history_keeps_only_visible_user_and_assistant_messages() {
-        let content = [
-            json!({"type":"session_meta","payload":{"model_provider":"custom"}}),
-            json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Question"}]}}),
-            json!({"type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"Provider instructions"}]}}),
-            json!({"type":"response_item","payload":{"type":"reasoning","content":[{"type":"reasoning_text","text":"private"}],"encrypted_content":null}}),
-            json!({"type":"response_item","payload":{"type":"reasoning","content":[],"encrypted_content":"ciphertext"}}),
-            json!({"type":"response_item","payload":{"type":"function_call","id":"msg_third_party","call_id":"call_1","name":"exec_command","arguments":"{}"}}),
-            json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"call_1","output":"private tool output"}}),
-            json!({"type":"response_item","payload":{"type":"web_search_call","id":"msg_search"}}),
-            json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Visible answer"}]}}),
-        ]
-        .into_iter()
-        .map(|value| value.to_string())
-        .collect::<Vec<_>>()
-        .join("\n")
-            + "\n";
-        let scan = super::scan_rollout(&content);
-        assert_eq!(scan.provider.as_deref(), Some("custom"));
-        assert_eq!(scan.removed, 6);
-        assert!(scan.foreign_tool_ids);
-        assert!(!scan.sanitized.contains("private"));
-        assert!(!scan.sanitized.contains("ciphertext"));
-        assert!(!scan.sanitized.contains("msg_third_party"));
-        assert!(!scan.sanitized.contains("Provider instructions"));
-        assert!(scan.sanitized.contains("Question"));
-        assert!(scan.sanitized.contains("Visible answer"));
-    }
-
-    #[test]
-    fn provider_mislabelled_thread_with_foreign_tool_ids_is_still_normalized() {
-        // Mirrors the reported failure: `session_meta` says `openai` but the
-        // tail carries `msg_`/`fco_` tool ids from a compatible-mode provider,
-        // which GPT rejects with "Expected an ID that begins with 'fc'".
-        let content = [
-            json!({"type":"session_meta","payload":{"model_provider":"openai"}}),
-            json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}}),
-            json!({"type":"response_item","payload":{"type":"reasoning","id":"msg_386fe015","content":[],"encrypted_content":"ciphertext"}}),
-            json!({"type":"response_item","payload":{"type":"function_call","id":"msg_93dfe382","call_id":"call_1554331f","name":"exec_command","arguments":"{}"}}),
-            json!({"type":"response_item","payload":{"type":"function_call_output","id":"fco_01a15daa","call_id":"call_1554331f","output":"tool output"}}),
-            json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}}),
-        ]
-        .into_iter()
-        .map(|value| value.to_string())
-        .collect::<Vec<_>>()
-        .join("\n")
-            + "\n";
-        let scan = super::scan_rollout(&content);
-        assert_eq!(scan.provider.as_deref(), Some("openai"));
-        assert_eq!(scan.removed, 3);
-        assert!(scan.foreign_tool_ids);
-        assert!(!scan.sanitized.contains("msg_93dfe382"));
-        assert!(!scan.sanitized.contains("fco_01a15daa"));
-        assert!(!scan.sanitized.contains("ciphertext"));
-        assert!(scan.sanitized.contains("hello"));
-        assert!(scan.sanitized.contains("ok"));
-    }
-
-    #[test]
-    fn genuine_openai_thread_with_fc_ids_is_left_untouched() {
-        // A real OpenAI thread keeps `fc_`/`rs_` ids and must not be rewritten
-        // just because it contains tool calls.
-        let content = [
-            json!({"type":"session_meta","payload":{"model_provider":"openai"}}),
-            json!({"type":"response_item","payload":{"type":"function_call","id":"fc_abc","call_id":"call_1","name":"exec_command","arguments":"{}"}}),
-            json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}}),
-        ]
-        .into_iter()
-        .map(|value| value.to_string())
-        .collect::<Vec<_>>()
-        .join("\n")
-            + "\n";
-        let scan = super::scan_rollout(&content);
-        assert!(!scan.foreign_tool_ids);
+    fn route_check_preserves_native_output_and_rejects_foreign_history() {
+        let native =
+            r#"{"type":"response_item","payload":{"type":"function_call_output","id":"fco_1"}}"#;
+        assert!(super::validate_route(native, "openai").is_ok());
+        let other = r#"{"type":"session_meta","payload":{"model_provider":"custom"}}"#;
+        assert!(super::validate_route(other, "openai").is_err());
+        assert!(super::validate_route(other, "custom").is_ok());
+        let foreign = r#"{"type":"response_item","payload":{"type":"function_call","id":"msg_1"}}"#;
+        assert!(super::validate_route(foreign, "openai").is_err());
     }
 
     #[test]
