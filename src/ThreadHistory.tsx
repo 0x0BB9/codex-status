@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { Thread, ThreadReadResponse } from "./generated/v2";
-import { listThreadHistory, type HistoryClient, type HistoryEntry } from "./lib/thread-history";
+import { listThreadHistory, selectHistory, type HistoryClient, type HistoryEntry } from "./lib/thread-history";
 import { getErrorMessage } from "./lib/error-message";
 
 type Props = {
@@ -42,6 +42,7 @@ export function ThreadHistory({ client, busy, providerNames, onRestored, onBusyC
   async function run(action: () => Promise<void>) {
     if (busy || operation.current) return;
     operation.current = true;
+    setConfirmRestoreAll(false);
     onBusyChange(true);
     setWorking(true);
     setError("");
@@ -51,11 +52,13 @@ export function ThreadHistory({ client, busy, providerNames, onRestored, onBusyC
     finally { operation.current = false; setWorking(false); onBusyChange(false); }
   }
 
-  const filtered = entries.filter(({ thread, archived }) =>
-    (scope === "all" || archived === (scope === "archived")) &&
-    [thread.name, thread.preview, thread.id, thread.modelProvider, providerNames[thread.modelProvider], thread.cwd]
-      .join(" ").toLocaleLowerCase().includes(query.toLocaleLowerCase()),
-  );
+  const { filtered, targets } = selectHistory(entries, scope, query, providerNames);
+
+  function resetSelection() {
+    setConfirmRestoreAll(false);
+    setConfirmRestore(null);
+    setLimit(40);
+  }
 
   return <section className="panel history-panel">
     <div className="section-header"><h2>找回聊天记录</h2>
@@ -70,26 +73,24 @@ export function ThreadHistory({ client, busy, providerNames, onRestored, onBusyC
     <p className="section-note">跨服务商查询本机聊天历史。取消归档后，官方侧栏仍可能按服务商筛选；继续 API 对话前请切回对应连接。</p>
     <div className="toolbar">
       <input aria-label="搜索历史记录" placeholder="搜索标题、服务商或任务 ID" value={query}
-        onChange={(event) => { setQuery(event.target.value); setLimit(40); }} />
-      <select aria-label="历史归档状态" value={scope} onChange={(event) => { setScope(event.target.value); setLimit(40); }}>
+        onChange={(event) => { setQuery(event.target.value); resetSelection(); }} />
+      <select aria-label="历史归档状态" value={scope} onChange={(event) => { setScope(event.target.value); resetSelection(); }}>
         <option value="all">全部历史</option><option value="active">未归档</option><option value="archived">已归档</option>
       </select>
-      <button type="button" disabled={busy || working || !entries.some((entry) => entry.archived)}
-        onClick={() => setConfirmRestoreAll(true)}>全部取消归档</button>
+      <button type="button" disabled={busy || working || !targets.length}
+        onClick={() => setConfirmRestoreAll(true)}>取消归档匹配项（{targets.length}）</button>
     </div>
-    {confirmRestoreAll && <div className="action-row">
-      <span>确认把 {entries.filter((entry) => entry.archived).length} 条已归档记录恢复到未归档列表？</span>
+    {confirmRestoreAll && targets.length > 0 && <div className="action-row">
+      <span>确认取消归档当前筛选结果中的全部 {targets.length} 条已归档记录？{filtered.length > limit ? "范围包括未展开的匹配项。" : ""}</span>
       <button type="button" disabled={busy || working} onClick={() => void run(async () => {
-        const targets = entries.filter((entry) => entry.archived);
         let restored = 0;
         for (const entry of targets) {
           try { await client.request("thread/unarchive", { threadId: entry.thread.id }); restored += 1; }
           catch { /* 单条失败不阻断其余记录 */ }
         }
-        setConfirmRestoreAll(false);
         setEntries(await listThreadHistory(client));
         onRestored();
-        setMessage(`已取消归档 ${restored} 条记录。服务商筛选仍可能影响官方客户端中的可见性。`);
+        setMessage(`已取消归档 ${restored} 条，失败 ${targets.length - restored} 条。服务商筛选仍可能影响官方客户端中的可见性。`);
       })}>确认恢复</button>
       <button type="button" onClick={() => setConfirmRestoreAll(false)}>取消</button>
     </div>}

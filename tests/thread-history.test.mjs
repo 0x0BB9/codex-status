@@ -5,8 +5,18 @@ import ts from "typescript";
 
 const source = readFileSync(new URL("../src/lib/thread-history.ts", import.meta.url), "utf8");
 const { outputText } = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2020 } });
-const { listThreadHistory, compareThreadHistory } = await import(`data:text/javascript;base64,${Buffer.from(outputText).toString("base64")}`);
+const { listThreadHistory, compareThreadHistory, selectHistory } = await import(`data:text/javascript;base64,${Buffer.from(outputText).toString("base64")}`);
 const entry = (id, archived = false, provider = "openai") => ({ thread: { id, modelProvider: provider, updatedAt: 1 }, archived });
+
+test("bulk restore includes only archived matches across all pages", () => {
+  const matches = Array.from({ length: 41 }, (_, i) => entry(String(i), true, "custom"));
+  const rows = [...matches, entry("active", false, "custom"), entry("other", true)];
+  const select = (scope, query) => selectHistory(rows, scope, query, { custom: "DeepSeek" }).targets;
+  assert.deepEqual(select("all", "deepseek"), matches);
+  assert.deepEqual(select("active", ""), []);
+  assert.deepEqual(select("archived", "other"), [rows.at(-1)]);
+  assert.deepEqual(select("all", "missing"), []);
+});
 
 test("backend string errors remain visible to the user", async () => {
   const source = readFileSync(new URL("../src/lib/error-message.ts", import.meta.url), "utf8");

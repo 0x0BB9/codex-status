@@ -24,6 +24,7 @@ use tauri_plugin_global_shortcut::ShortcutState;
 use toml_edit::{value, DocumentMut, Item, Table};
 #[cfg(test)]
 mod history_bridge;
+mod account_quota;
 
 const MAIN_WINDOW_LABEL: &str = "main";
 #[cfg(target_os = "macos")]
@@ -668,6 +669,17 @@ async fn limited_json(mut response: reqwest::Response) -> Result<Value, String> 
     }
 
     serde_json::from_slice(&bytes).map_err(|_| "重置次数响应格式已变化。".to_string())
+}
+
+#[tauri::command]
+fn notify_quota(app: AppHandle, title: String, body: String) -> Result<(), String> {
+    use tauri_plugin_notification::NotificationExt;
+    app.notification()
+        .builder()
+        .title(title)
+        .body(body)
+        .show()
+        .map_err(|_| "无法发送系统通知".to_string())
 }
 
 #[tauri::command]
@@ -2412,6 +2424,7 @@ pub fn run() {
                 .build(),
         )
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -2444,6 +2457,8 @@ pub fn run() {
             restart_codex_desktop_client,
             read_desktop_bridge_status,
             read_codex_reset_credits,
+            notify_quota,
+            account_quota::read_saved_account_quota,
             list_thread_board_metadata,
             log_app_error,
             export_thread_history,

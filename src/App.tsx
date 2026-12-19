@@ -1,3 +1,4 @@
+import { createPortal } from "react-dom";
 import {
   startTransition,
   useDeferredValue,
@@ -15,6 +16,9 @@ import {
 import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
 import { ThreadHistory } from "./ThreadHistory";
+import { useAccountQuotas } from "./lib/use-account-quotas";
+import { rankAccounts } from "./lib/quota-batch";
+import { checkQuota, countdown, type Sample } from "./lib/quota-alerts";
 import { getErrorMessage } from "./lib/error-message";
 import { listThreadHistory, compareThreadHistory, describeHistoryChanges, type HistoryClient, type HistoryEntry } from "./lib/thread-history";
 import { openUrl } from "@tauri-apps/plugin-opener";
@@ -30,6 +34,7 @@ import type {
   LoginAccountParams,
   LoginAccountResponse,
   RateLimitSnapshot,
+  RateLimitWindow,
   Thread,
   ThreadListParams,
   ThreadListResponse,
@@ -82,7 +87,9 @@ type AppTheme =
   | "forest"
   | "coral"
   | "graphite";
-type ThreadFilter = "all" | "recent" | "idle" | "systemError";
+const pages = { accounts: "账号", board: "看板", more: "更多" } as const;
+type Page = keyof typeof pages;
+type ThreadFilter = "active" | "waiting" | "pinned" | "all" | "recent" | "idle" | "systemError";
 type ThreadGroupBy = "none" | "project" | "priority" | "stage";
 type AppUpdatePhase =
   | "idle"
@@ -143,11 +150,10 @@ const RESTART_CODEX_CLIENT_AFTER_SWITCH_KEY =
 const APP_THEME_STORAGE_KEY = "codex-status-floater.theme";
 const LAST_RUN_APP_VERSION_KEY = "codex-status-floater.lastRunAppVersion";
 const PENDING_APP_UPDATE_KEY = "codex-status-floater.pendingAppUpdate";
-const CURRENT_RELEASE_VERSION = "0.1.20";
+const CURRENT_RELEASE_VERSION = "0.1.27";
 const CURRENT_RELEASE_NOTES = [
-  "编辑 API 连接时可以留空 API Key，直接沿用已保存的凭据，方便只调整模型 ID。",
-  "保存 API 连接后会自动同步模型目录，避免配置里的模型与目录不一致。",
-  "切换连接后会把本次被官方客户端新增归档的聊天自动取消归档，还原侧栏历史。",
+  "悬浮时隐藏标题栏，横向倒计时单行显示。",
+  "直连设置移入管理，重启设置移入更多。",
 ].join("\n");
 
 function normalizeBridgeStatusMessage(status: DesktopBridgeStatus) {
@@ -155,10 +161,10 @@ function normalizeBridgeStatusMessage(status: DesktopBridgeStatus) {
     return "GPT 服务端当前负载较高，Codex 正在等待后重试。";
   }
   if (/expected an id that begins with ['\"]fc_/i.test(status.message)) {
-    return "旧聊天包含第三方工具调用格式，当前版本会在下次重新打开聊天时自动转换。";
+    return "这条聊天的工具调用格式与当前模型不兼容。浮窗不会改写聊天记录，请切回原连接或新建聊天。";
   }
   if (/array too long/i.test(status.message)) {
-    return "旧聊天包含不兼容的隐藏推理数据，当前版本会在下次重新打开聊天时自动转换。";
+    return "这条聊天的推理数据与当前模型不兼容。浮窗不会改写聊天记录，请切回原连接或新建聊天。";
   }
   return status.message;
 }
@@ -234,6 +240,7 @@ const PLAN_TYPE_LABELS: Record<PlanType, string> = {
 };
 const THREAD_FILTER_LABELS: Record<ThreadFilter, string> = {
   all: "全部",
+  active: "进行中", waiting: "待处理", pinned: "关注",
   recent: "最近活跃",
   idle: "空闲",
   systemError: "异常",
@@ -431,17 +438,24 @@ function getUsageToneText(
   }
 }
 
-function getCompactUsageToneText(value: number | null | undefined) {
-  switch (getUsageTone(value)) {
-    case "danger":
-      return "紧张";
-    case "warning":
-      return "偏高";
-    case "safe":
-      return "正常";
-    default:
-      return "未知";
+function ResetClock({ reset, wide }: { reset?: number | null; wide: boolean }) {
+  const [now, setNow] = useState(() => Date.now() / 1000);
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now() / 1000), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+  if (wide && reset && reset > now) {
+    const minutes = Math.ceil((reset - now) / 60);
+    const h = Math.floor(minutes / 60);
+    const label = h >= 24 ? Math.floor(h / 24) + "天" + h % 24 + "时"
+      : h ? h + "h" + minutes % 60 + "m" : minutes + "m";
+    return <small>{label} 后重置</small>;
   }
+  return <small>{countdown(reset, now)}{reset && reset > now ? <><br />后重置</> : null}</small>;
+}
+
+function shortName(name: string) {
+  return name.trim().split(/[@\s]/)[0];
 }
 
 function formatRateLimitWindowSummaryLabel(
@@ -511,6 +525,7 @@ function getGlobalPrimaryUsage(rateLimits: RateLimitSnapshot[]) {
   const primaryWindows = rateLimits
     .map((snapshot) => ({
       poolLabel: snapshot.limitName ?? snapshot.limitId ?? "默认额度池",
+      secondary: snapshot.secondary,
       window: snapshot.primary,
     }))
     .filter((entry) => entry.window?.usedPercent !== undefined);
@@ -534,6 +549,7 @@ function getGlobalPrimaryUsage(rateLimits: RateLimitSnapshot[]) {
   const usedPercent = selectedWindow?.usedPercent ?? null;
 
   return {
+    windows: [selectedWindow, tightest?.secondary],
     compactLabel: formatRateLimitWindowCompactLabel(selectedWindow),
     label: formatRateLimitWindowSummaryLabel(selectedWindow),
     poolLabel: tightest?.poolLabel ?? null,
@@ -695,6 +711,30 @@ function formatResetTimeDetails(unixSeconds: number | null | undefined) {
 
   const relative = formatRelativeTime(unixSeconds);
   return `${relative} · ${formatResetTime(unixSeconds)}`;
+}
+
+function AccountQuota({ windows, error }: {
+  windows?: (RateLimitWindow | null | undefined)[];
+  error?: string | null;
+}) {
+  if (error) return <p className="quota-unavailable">{error}</p>;
+  if (!windows) return <p>正在读取额度…</p>;
+  if (!windows.some(Boolean)) return <p>暂无额度数据</p>;
+  return <div className="account-quota">
+    {windows.map((item, index) => {
+      if (!item) return null;
+      const remaining = clamp(100 - item.usedPercent, 0, 100);
+      const expired = item.resetsAt != null && item.resetsAt * 1000 <= Date.now();
+      return <div className={"quota-line " + (expired ? "expired" : getUsageTone(item.usedPercent))} key={index}>
+        <span>{item.windowDurationMins ? formatRateLimitWindowCompactLabel(item) : "额度"}剩余</span>
+        <strong>{expired ? "待更新" : formatPercent(remaining)}</strong>
+        <span>{item.resetsAt ? formatResetTime(item.resetsAt) + " 重置" : "重置时间未知"}</span>
+        <span className="quota-track" aria-hidden="true">
+          <span style={{ width: expired ? "0%" : remaining + "%" }} />
+        </span>
+      </div>;
+    })}
+  </div>;
 }
 
 function parseResetCreditExpiration(value: string) {
@@ -1258,6 +1298,18 @@ function getThreadGroupSortValue(label: string, metadata: ThreadBoardMetadata, g
 }
 
 function App() {
+  const isTauri = isTauriRuntime();
+  const [page, setPage] = useState<Page>(isTauri ? "accounts" : "board");
+  const [managingAccounts, setManagingAccounts] = useState(false);
+  function navigate(next: Page) {
+    if (page !== next && !isApiConnectionFormOpen) {
+      setManagingAccounts(false);
+      setConfirmingDeleteAccountKey(null);
+    }
+    setPage(next);
+    setIsThemePickerOpen(false);
+    window.scrollTo(0, 0);
+  }
   const clientRef = useRef<DashboardClient | null>(null);
   const appUpdateRef = useRef<Update | null>(null);
   const isCheckingForUpdateRef = useRef(false);
@@ -1311,6 +1363,9 @@ function App() {
   const [groupBy, setGroupBy] = useState<ThreadGroupBy>("none");
   const [editingThreadId, setEditingThreadId] = useState<string | null>(null);
   const [floatingMode, setFloatingMode] = useState<FloatingMode>("expanded");
+  const [privacy, setPrivacy] = useState(() => localStorage.getItem("ui.private") === "true");
+  const [horizontal, setHorizontal] = useState(() => localStorage.getItem("ui.horizontal") !== "false");
+  const [testStatus, setTestStatus] = useState("");
   const [isFloatingDimmed, setIsFloatingDimmed] = useState(false);
   const [isLaunching, setIsLaunching] = useState(false);
   const [isStartingAccountLogin, setIsStartingAccountLogin] = useState(false);
@@ -1361,7 +1416,6 @@ function App() {
   const [confirmingDeleteAccountKey, setConfirmingDeleteAccountKey] = useState<
     string | null
   >(null);
-  const isTauri = isTauriRuntime();
   const deferredQuery = useDeferredValue(query);
 
   const appendServerLog = useEffectEvent((line: string) => {
@@ -1544,6 +1598,7 @@ function App() {
       }),
     ]);
 
+    if (clientRef.current !== client) return;
     startTransition(() => {
       if (accountResult.status === "fulfilled") {
         setAccount(accountResult.value.account);
@@ -1745,6 +1800,7 @@ function App() {
   const connectToServer = useEffectEvent(
     async (options?: { launchIfNeeded?: boolean }) => {
       setConnectionState("connecting");
+      setRateLimits([]);
       setLastError(null);
       setRateLimitError(null);
 
@@ -1836,19 +1892,21 @@ function App() {
         }
 
         clearFloatingIdleTimers();
+        // setSize restores the content area, not the decorated frame.
+        const contentSize = await appWindow.innerSize();
         lastExpandedWindowRef.current = {
           position: {
             x: position.x,
             y: position.y,
           },
           size: {
-            height: size.height,
-            width: size.width,
+            height: contentSize.height,
+            width: contentSize.width,
           },
         };
 
         const peekSize = getPhysicalSizeFromLogical(
-          FLOATING_PEEK_LOGICAL_SIZE,
+          horizontal ? { width: 270, height: 52 } : FLOATING_PEEK_LOGICAL_SIZE,
           monitor,
         );
         const nextPosition = getRightDockPosition(
@@ -1858,6 +1916,7 @@ function App() {
           position.y,
         );
 
+        await appWindow.setDecorations(false);
         await appWindow.setMinSize(peekSize);
         await appWindow.setSize(peekSize);
         await appWindow.setPosition(nextPosition);
@@ -1865,7 +1924,7 @@ function App() {
         setFloatingMode("peek");
         setIsFloatingDimmed(false);
       } catch {
-        // Floating behavior is an ergonomic layer; connection/status sync should keep working.
+        await getCurrentWindow().setDecorations(true).catch(() => {});
       }
     },
   );
@@ -1912,20 +1971,19 @@ function App() {
           expandedMinSize.height,
         ),
       );
-      const nextPosition = getRightDockPosition(
-        monitor,
-        targetSize.width,
-        targetSize.height,
-        snapshot?.position.y ?? position.y,
-      );
-
+      await appWindow.setDecorations(true);
       await appWindow.setMinSize(expandedMinSize);
       await appWindow.setSize(targetSize);
+      const frame = await appWindow.outerSize();
+      const nextPosition = getRightDockPosition(
+        monitor, frame.width, frame.height, snapshot?.position.y ?? position.y,
+      );
       await appWindow.setPosition(nextPosition);
 
       setFloatingMode("expanded");
       setIsFloatingDimmed(false);
     } catch {
+      await getCurrentWindow().setDecorations(true).catch(() => {});
       setFloatingMode("expanded");
       setIsFloatingDimmed(false);
     }
@@ -2177,6 +2235,7 @@ function App() {
       ? getAuthAccountTitle(targetAccount)
       : undefined;
 
+    if (targetAccountKey) window.scrollTo(0, 0);
     setIsStartingAccountLogin(true);
     setAuthError(null);
     setAccountLoginMessage(null);
@@ -2397,6 +2456,7 @@ function App() {
     let previousHistory: HistoryEntry[] = [];
     let accountWasReplaced = false;
     let apiThreadId: string | null = null;
+    window.scrollTo(0, 0);
     setSwitchingAccountKey(accountKey);
     setHistoryRecoveryOpen(false);
     setApiConnectionMessage(null);
@@ -2906,7 +2966,11 @@ function App() {
   const normalizedQuery = deferredQuery.trim().toLowerCase();
   const visibleThreads = threads
     .filter((thread) => {
-      if (filter !== "all" && getThreadFilterKey(thread) !== filter) {
+      const tone = getThreadStatusTone(thread);
+      if (filter === "active" ? tone !== "active"
+        : filter === "waiting" ? tone !== "approval" && tone !== "input"
+        : filter === "pinned" ? !getThreadBoardMetadata(threadBoard, thread.id).pinned
+        : filter !== "all" && getThreadFilterKey(thread) !== filter) {
         return false;
       }
 
@@ -2966,6 +3030,7 @@ function App() {
   const activeConnectionIsApi = isApiConnectionAccount(activeAuthAccount);
   const globalPrimaryUsage = activeConnectionIsApi
     ? {
+        windows: [],
         compactLabel: "API",
         label: "API 独立计费",
         poolLabel: activeAuthAccount?.model ?? null,
@@ -3010,6 +3075,67 @@ function App() {
         return String(left.sortValue).localeCompare(String(right.sortValue), "zh-CN");
       });
   })();
+  const navigationLocked = isHistoryBusy || Boolean(switchingAccountKey) ||
+    isStartingAccountLogin || Boolean(accountLoginFlow) || isRestartingCodexClient ||
+    isSavingAccount || isSavingApiConnection || Boolean(deletingAccountKey);
+  const liveQuotaMatches = isConnected && account?.type === "chatgpt" &&
+    Boolean(activeAuthAccount?.email) &&
+    activeAuthAccount?.email?.toLowerCase() === account.email.toLowerCase() &&
+    !rateLimitError && globalPrimaryUsage.windows.some(Boolean);
+  const quotaPaused = Boolean(switchingAccountKey || accountLoginFlow || isStartingAccountLogin);
+  const quotas = useAccountQuotas(authRegistry, quotaPaused,
+    !liveQuotaMatches && !isBusy && !activeConnectionIsApi);
+  const { ordered, recommended } = rankAccounts(authAccounts, activeAuthKey, quotas.results);
+  const [alerts, setAlerts] = useState(() => ({
+    low: localStorage.getItem("quota.low") !== "false",
+    reset: localStorage.getItem("quota.reset") !== "false",
+  }));
+  const [alertError, setAlertError] = useState(false);
+  useEffect(() => {
+    if (!isTauri || !activeAuthKey || !authRegistry || quotaPaused) return;
+    const now = Date.now() / 1000;
+    for (const entry of authRegistry.accounts) {
+      if (isApiConnectionAccount(entry) || entry.invalid_at) continue;
+      const active = entry.account_key === activeAuthKey;
+      const saved = quotas.results[entry.account_key];
+      const windows = active && liveQuotaMatches ? getGlobalPrimaryUsage(rateLimits).windows
+        : saved?.error || saved?.needsLogin ? [] : saved?.windows ?? [];
+      for (const item of windows) {
+        if (!item || ![300, 10080].includes(item.windowDurationMins ?? 0)) continue;
+        const key = "quota.sample." + entry.account_key + "." + item.windowDurationMins;
+        const raw = localStorage.getItem(key);
+        let previous: Sample | undefined;
+        try { previous = raw ? JSON.parse(raw) : undefined; } catch { /* replace broken cache */ }
+        const next = checkQuota(previous, item, active, now);
+        if (!next) continue;
+        const data = JSON.stringify(next.sample);
+        if (raw !== data) localStorage.setItem(key, data);
+        if (!next.alert || !(next.alert === "low" ? alerts.low : alerts.reset)) continue;
+        void invoke("notify_quota", {
+          title: next.alert === "low" ? "Codex 额度不足" : "Codex 额度已重置",
+          body: (privacy ? "账号" + (authRegistry.accounts.indexOf(entry) + 1) : shortName(getAuthAccountTitle(entry))) + " · " + formatRateLimitWindowCompactLabel(item)
+            + "剩余 " + formatPercent(next.sample.remaining),
+        }).then(() => setAlertError(false)).catch(() => setAlertError(true));
+      }
+    }
+  }, [isTauri, activeAuthKey, authRegistry, quotaPaused, quotas.results, liveQuotaMatches, rateLimits, alerts, privacy]);
+  const savedActive = activeAuthKey ? quotas.results[activeAuthKey] : undefined;
+  const peekWindows = quotaPaused ? [] : liveQuotaMatches || !activeAuthAccount
+    ? globalPrimaryUsage.windows : savedActive?.error ? [] : savedActive?.windows ?? [];
+  const peek = peekWindows.find(w => w?.windowDurationMins === 300) ?? peekWindows.find(Boolean);
+  const peekName = privacy ? (activeAuthAccount ? "账号" + (authAccounts.indexOf(activeAuthAccount) + 1) : "当前账号")
+    : activeAuthAccount ? getAuthAccountTitle(activeAuthAccount)
+    : account?.type === "chatgpt" ? account.email : "未登录";
+  const liveReset = Math.min(...globalPrimaryUsage.windows.map(item =>
+    item?.resetsAt ? item.resetsAt * 1000 : Infinity));
+  useEffect(() => {
+    if (quotaPaused || !liveQuotaMatches || !Number.isFinite(liveReset)) return;
+    const delay = liveReset - Date.now();
+    // Regular polling covers stale timestamps and timers beyond the browser limit.
+    if (delay <= 0 || delay > 2_147_480_000) return;
+    const timer = window.setTimeout(() => void refreshSnapshot(), delay + 2_000);
+    return () => window.clearTimeout(timer);
+  }, [activeAuthKey, liveReset, liveQuotaMatches, quotaPaused]);
   const isPeekMode = floatingMode === "peek";
   const activeTheme =
     APP_THEMES.find((theme) => theme.id === appTheme) ?? APP_THEMES[0];
@@ -3032,21 +3158,19 @@ function App() {
       {isPeekMode ? (
         <button
           aria-label="点击展开 Codex 状态浮窗"
-          className={`peek-capsule peek-${globalPrimaryUsage.tone}`}
+          className={`peek-capsule ${horizontal ? "peek-wide" : ""} peek-${activeConnectionIsApi ? "safe" : getUsageTone(peek?.usedPercent)}`}
           title="点击展开状态看板"
           type="button"
           onClick={() => void expandFloatingWindow()}
         >
           <span className="peek-grip" data-tauri-drag-region />
-          <span className="peek-label">{globalPrimaryUsage.compactLabel}</span>
+          <span className="peek-name">{shortName(peekName)}</span>
+          <span className="peek-label">{activeConnectionIsApi ? "API" : peek ? formatRateLimitWindowCompactLabel(peek) + "剩余" : "剩余额度"}</span>
           <strong>
-            {activeConnectionIsApi ? "已连接" : formatPercent(globalPrimaryUsage.usedPercent)}
+            {activeConnectionIsApi ? (isConnected ? "已连接" : "未连接") : peek ? formatPercent(Math.max(0, 100 - peek.usedPercent)) : "暂无"}
           </strong>
-          <small>
-            {activeConnectionIsApi
-              ? activeAuthAccount?.model ?? "API 模型"
-              : getCompactUsageToneText(globalPrimaryUsage.usedPercent)}
-          </small>
+          {activeConnectionIsApi ? <small>{activeAuthAccount?.model ?? "API 模型"}</small>
+            : <ResetClock wide={horizontal} reset={peek?.resetsAt} />}
         </button>
       ) : (
         <>
@@ -3089,7 +3213,7 @@ function App() {
             ) : null}
           </p>
           <h1>
-            {activeConnectionIsApi && activeAuthAccount
+            {privacy && account ? peekName : activeConnectionIsApi && activeAuthAccount
               ? `${getAuthAccountTitle(activeAuthAccount)} · ${activeAuthAccount.model ?? "API"}`
               : describeAccount(account)}
           </h1>
@@ -3143,6 +3267,12 @@ function App() {
         </div>
       </header>
 
+      {page !== "accounts" && isTauri && (
+        <button className="switch-shortcut" disabled={navigationLocked} onClick={() => navigate("accounts")}>
+          <span>{activeConnectionIsApi ? "API 独立计费" : "当前连接"}</span>
+          <strong>切换账号 ›</strong>
+        </button>
+      )}
       {isThemePickerOpen ? (
         <section aria-label="界面主题" className="theme-picker" id="theme-picker">
           <div className="theme-picker-heading">
@@ -3252,29 +3382,23 @@ function App() {
         </section>
       ) : null}
 
-      <aside className={`quota-ribbon quota-ribbon-${globalPrimaryUsage.tone}`}>
-        <div>
-          <span>{globalPrimaryUsage.label}</span>
-          <strong>
-            {activeConnectionIsApi ? "按 API 用量计费" : formatPercent(globalPrimaryUsage.usedPercent)}
-          </strong>
-        </div>
-        <p>
-          {activeConnectionIsApi
-            ? `${activeAuthAccount?.model ?? "API 模型"} · 不占用 Plus 五小时/一周额度`
-            : `${getUsageToneText(globalPrimaryUsage.usedPercent, globalPrimaryUsage.label)}${
-                globalPrimaryUsage.poolLabel
-                  ? ` · ${globalPrimaryUsage.poolLabel}`
-                  : " · 等待额度数据"
-              } · ${
-                globalPrimaryUsage.resetsAt
-                  ? `重置 ${formatResetTimeDetails(globalPrimaryUsage.resetsAt)}`
-                  : "重置时间暂无"
-              }`}
-        </p>
-      </aside>
+      {(page === "board" || (page === "accounts" && !activeAuthAccount)) && isConnected && !activeConnectionIsApi && (
+        <button className="balance" disabled={navigationLocked} onClick={() => navigate("more")} title="查看额度详情">
+          {globalPrimaryUsage.windows.map((item, i) => {
+            if (!item) return null;
+            const remaining = item.usedPercent == null ? null : clamp(100 - item.usedPercent, 0, 100);
+            return <span className={"balance-row " + getUsageTone(item.usedPercent)} key={i}>
+              <span>{formatRateLimitWindowCompactLabel(item)}剩余</span>
+              <strong>{formatPercent(remaining)}</strong>
+              <small>{item.resetsAt ? formatResetTimeDetails(item.resetsAt) + " 重置" : "重置时间未知"}</small>
+              <span className="track"><span style={{width: (remaining ?? 0) + "%"}} /></span>
+            </span>;
+          })}
+          {globalPrimaryUsage.usedPercent == null || displayedRateLimitError ? <span>{displayedRateLimitError || "暂无额度，查看详情 ›"}</span> : null}
+        </button>
+      )}
 
-      {desktopBridgeStatus ? (
+      {page === "board" && desktopBridgeStatus ? (
         <aside
           className={`bridge-status bridge-status-${desktopBridgeStatus.state}`}
           role={desktopBridgeStatus.state === "failed" ? "alert" : "status"}
@@ -3283,7 +3407,7 @@ function App() {
             <span>Codex 客户端</span>
             <strong>
               {desktopBridgeStatus.state === "preparing"
-                ? "正在准备旧聊天"
+                ? "正在检查聊天兼容性"
                 : desktopBridgeStatus.state === "working"
                   ? "模型处理中"
                   : desktopBridgeStatus.state === "retrying"
@@ -3297,7 +3421,7 @@ function App() {
         </aside>
       ) : null}
 
-      <section className="panel connection-panel">
+      {(page === "more" || !isConnected || displayedError) && <section className="panel connection-panel">
         <div className="action-row">
           <button
             className="primary"
@@ -3332,18 +3456,48 @@ function App() {
             ))}
           </div>
         ) : null}
-      </section>
+      </section>}
 
-      {isTauri ? (
-        <section className="panel account-panel">
+      {isTauri && page === "accounts" ? (
+        <section className={`panel account-panel${managingAccounts ? "" : " quick-switch"}`}>
           <div className="section-header">
-            <div>
-              <p className="section-eyebrow">账号</p>
-              <h2>账号切换</h2>
-            </div>
-            <span className="section-note">{authAccounts.length} 个账号</span>
+            <h2>账号切换 <span className="section-note">{authAccounts.length}</span></h2>
+            <button className="chip" aria-pressed={privacy} onClick={() => {
+              localStorage.setItem("ui.private", String(!privacy));
+              setPrivacy(!privacy);
+            }}>{privacy ? "退出隐私" : "隐私"}</button>
+            {authAccounts.some(a => !isApiConnectionAccount(a)) && (
+              <button type="button" className="chip quota-refresh" disabled={navigationLocked || quotas.loading}
+                title="刷新所有 ChatGPT 账号的额度。每 5 分钟及额度重置后自动刷新"
+                onClick={() => {
+                  quotas.refresh();
+                  if (isConnected) void refreshSnapshot();
+                }}>
+                {quotas.loading ? "刷新中…" : "刷新额度"}
+              </button>
+            )}
+            {authAccounts.length > 0 && (
+              <button type="button" className="chip" aria-expanded={managingAccounts}
+                disabled={navigationLocked || isApiConnectionFormOpen}
+                onClick={() => {
+                  setConfirmingDeleteAccountKey(null);
+                  setManagingAccounts(!managingAccounts);
+                }}>
+                {managingAccounts ? "完成" : "管理"}
+              </button>
+            )}
           </div>
 
+          {managingAccounts && (
+            <label className="switch-row quota-network">
+              <input type="checkbox" checked={quotas.direct} disabled={navigationLocked}
+                onChange={event => quotas.changeDirect(event.currentTarget.checked)} />
+              <span>仅额度查询直连
+                <small>跳过系统代理查询账号列表额度，不影响聊天连接。</small>
+              </span>
+            </label>
+          )}
+          {(managingAccounts || authAccounts.length === 0) && (
           <div className="action-row account-actions">
             <button
               type="button"
@@ -3406,6 +3560,7 @@ function App() {
               刷新账号
             </button>
           </div>
+          )}
 
           {isApiConnectionFormOpen ? (
             <div className="api-connection-form">
@@ -3533,7 +3688,7 @@ function App() {
                 </strong>
                 <small>
                   {accountLoginFlow.targetAccountKey
-                    ? "请确认网页中选择的是同一账号；验证成功后会清除失效标记。"
+                    ? "请在网页中选择对应账号。登录成功后会将它设为当前账号。"
                     : "登录完成后会自动保存为本地账号快照，并设为当前账号。"}
                 </small>
               </div>
@@ -3570,34 +3725,8 @@ function App() {
             </div>
           ) : null}
 
-          <div className="account-restart-box">
-            <label className="switch-row">
-              <input
-                checked={restartCodexClientAfterSwitch}
-                disabled={Boolean(switchingAccountKey) || isRestartingCodexClient}
-                type="checkbox"
-                onChange={(event) =>
-                  setRestartCodexClientAfterSwitch(event.currentTarget.checked)
-                }
-              />
-              <span>
-                <strong>账号变更后自动重启 Codex 客户端</strong>
-                <small>
-                  添加或切换账号成功后关闭并重新打开官方客户端；新版 ChatGPT 客户端的独立登录会话可能仍需手动确认。
-                </small>
-              </span>
-            </label>
-            <button
-              type="button"
-              onClick={() => void handleRestartCodexClient()}
-              disabled={Boolean(switchingAccountKey) || isRestartingCodexClient}
-            >
-              {isRestartingCodexClient ? "重启中..." : "立即重启 Codex 客户端"}
-            </button>
-          </div>
-
-          {authError ? <p className="error-text">{authError}</p> : null}
-          {accountLoginMessage ? <p className="hint">{accountLoginMessage}</p> : null}
+          {authError ? <p role="alert" className="error-text">{authError}</p> : null}
+          {accountLoginMessage ? <p role="status" className="hint">{accountLoginMessage}</p> : null}
           {codexClientRestartMessage ? (
             <p className="hint">{codexClientRestartMessage}</p>
           ) : null}
@@ -3608,39 +3737,65 @@ function App() {
             </p>
           ) : (
             <div className="account-list">
-              {authAccounts.map((authAccount) => {
+              {ordered.map((authAccount) => {
                 const isActiveAccount = authAccount.account_key === activeAuthKey;
                 const isSwitching = switchingAccountKey === authAccount.account_key;
                 const isDeleting = deletingAccountKey === authAccount.account_key;
                 const isConfirmingDelete =
                   confirmingDeleteAccountKey === authAccount.account_key;
                 const isInvalid = Boolean(authAccount.invalid_at);
-                const accountTitle = getAuthAccountTitle(authAccount);
-                const accountEmail = getAuthAccountEmail(authAccount);
+                const number = authAccounts.indexOf(authAccount) + 1;
+                const accountTitle = privacy ? "账号" + number : getAuthAccountTitle(authAccount);
+                const accountEmail = privacy ? null : getAuthAccountEmail(authAccount);
+                const hue = Array.from(authAccount.account_key).reduce((h, c) => (h * 31 + c.charCodeAt(0)) % 360, 0);
+                const savedQuota = quotas.results[authAccount.account_key];
+                const quotaNeedsLogin = !isApiConnectionAccount(authAccount) &&
+                  !(isActiveAccount && liveQuotaMatches) && savedQuota?.needsLogin;
+                const showRecommendation = !quotas.loading && !quotaPaused &&
+                  recommended === authAccount.account_key;
 
                 return (
                   <article
-                    className={`account-card${isInvalid ? " account-card-invalid" : ""}`}
+                    className={`account-card${isInvalid ? " account-card-invalid" : ""}${showRecommendation ? " recommended" : ""}`}
                     key={authAccount.account_key}
                   >
                     <div>
                       <h3>
+                        <span className="account-avatar" aria-hidden="true" style={{backgroundColor: "hsl(" + hue + " 42% 38%)"}}>
+                          {privacy ? number : Array.from(accountTitle)[0]?.toUpperCase()}
+                        </span>
                         <span className="account-title">{accountTitle}</span>
+                        {!managingAccounts && !isApiConnectionAccount(authAccount) && <small>{formatAuthPlan(authAccount.plan)}</small>}
+                        {showRecommendation && (
+                          <span className="quota-pick" title="可用备选账号中五小时剩余额度最高，同等条件优先周额度更多的账号">推荐</span>
+                        )}
                         {accountEmail ? (
                           <span className="account-email" title={accountEmail}>
                             {accountEmail}
                           </span>
                         ) : null}
                       </h3>
-                      <p>
+                      {(managingAccounts || isApiConnectionAccount(authAccount)) && <p>
                         {isApiConnectionAccount(authAccount)
                           ? `API 计费 · ${authAccount.model ?? "未设置模型"} · ${
-                              authAccount.key_hint ?? "Key 已保护"
+                              privacy ? "Key 已保护" : authAccount.key_hint ?? "Key 已保护"
                             }`
-                          : `${formatAuthPlan(authAccount.plan)} · ${
-                              authAccount.auth_mode ?? "chatgpt"
-                            } · 最近使用 ${formatUnixTime(authAccount.last_used_at)}`}
-                      </p>
+                          : managingAccounts
+                            ? `${formatAuthPlan(authAccount.plan)} · 最近使用 ${formatUnixTime(authAccount.last_used_at)}`
+                            : formatAuthPlan(authAccount.plan)}
+                      </p>}
+                      {!isApiConnectionAccount(authAccount) && !isInvalid && (
+                        switchingAccountKey || accountLoginFlow || isStartingAccountLogin
+                          ? <p>等待账号验证…</p>
+                          : isActiveAccount && liveQuotaMatches
+                            ? <AccountQuota windows={globalPrimaryUsage.windows} />
+                            : <AccountQuota windows={savedQuota?.windows} error={savedQuota?.error} />
+                      )}
+                      {(quotaNeedsLogin || isInvalid) && !isApiConnectionAccount(authAccount) && (
+                        <p className="relogin-note">
+                          登录成功后将设为当前账号{restartCodexClientAfterSwitch ? "并重启客户端" : ""}。
+                        </p>
+                      )}
                       {isInvalid ? (
                         <p
                           className="account-invalid-message"
@@ -3662,21 +3817,15 @@ function App() {
                       {!isActiveAccount ? (
                         <button
                           type="button"
-                          className="chip"
-                          disabled={
-                            Boolean(switchingAccountKey) ||
-                            isHistoryBusy ||
-                            Boolean(deletingAccountKey) ||
-                            Boolean(accountLoginFlow) ||
-                            isSavingAccount ||
-                            isRestartingCodexClient
-                          }
+                          className="chip primary switch-account"
+                          disabled={navigationLocked}
+                          aria-label={`切换到 ${accountTitle}`}
                           onClick={() => void handleSwitchAccount(authAccount.account_key)}
                         >
                           {isSwitching ? "切换中..." : "切换"}
                         </button>
                       ) : null}
-                      {isApiConnectionAccount(authAccount) ? (
+                      {managingAccounts && isApiConnectionAccount(authAccount) ? (
                         <button
                           type="button"
                           className="chip"
@@ -3690,7 +3839,7 @@ function App() {
                             : "测试"}
                         </button>
                       ) : null}
-                      {isApiConnectionAccount(authAccount) ? (
+                      {managingAccounts && !isInvalid && isApiConnectionAccount(authAccount) ? (
                         <button
                           type="button"
                           className="chip"
@@ -3712,17 +3861,11 @@ function App() {
                           编辑连接
                         </button>
                       ) : null}
-                      {isInvalid ? (
+                      {isInvalid || quotaNeedsLogin ? (
                         <button
                           type="button"
                           className="chip account-relogin-button"
-                          disabled={
-                            Boolean(switchingAccountKey) ||
-                            Boolean(deletingAccountKey) ||
-                            Boolean(accountLoginFlow) ||
-                            isStartingAccountLogin ||
-                            isRestartingCodexClient
-                          }
+                          disabled={navigationLocked || isBusy}
                           onClick={() => {
                             setConfirmingDeleteAccountKey(null);
                             if (isApiConnectionAccount(authAccount)) {
@@ -3744,7 +3887,7 @@ function App() {
                           {isApiConnectionAccount(authAccount) ? "编辑连接" : "重新登录"}
                         </button>
                       ) : null}
-                      {!isActiveAccount && isConfirmingDelete ? (
+                      {managingAccounts && !isActiveAccount && isConfirmingDelete ? (
                         <div className="account-delete-confirm">
                           <button
                             type="button"
@@ -3765,7 +3908,7 @@ function App() {
                             取消
                           </button>
                         </div>
-                      ) : !isActiveAccount ? (
+                      ) : managingAccounts && !isActiveAccount ? (
                         <button
                           type="button"
                           className="chip account-delete-button"
@@ -3789,14 +3932,78 @@ function App() {
             </div>
           )}
 
-          <p className="hint">
+
+          {managingAccounts && <p className="hint">
             Plus 与 API 连接会切换模型 provider；失败时自动恢复原连接。API Key 长期保存在系统凭据库，激活期间只写入权限受限的 provider 配置，Plus 登录保持不变。
-          </p>
+          </p>}
           {apiConnectionMessage ? <p className="hint">{apiConnectionMessage}</p> : null}
         </section>
       ) : null}
 
-      {isConnected && activeConnectionIsApi ? (
+      {page === "more" && (
+        <section className="panel">
+          {isTauri && (
+            <div className="account-restart-box">
+              <label className="switch-row">
+                <input
+                  checked={restartCodexClientAfterSwitch}
+                  disabled={Boolean(switchingAccountKey) || isRestartingCodexClient}
+                  type="checkbox"
+                  onChange={(event) =>
+                    setRestartCodexClientAfterSwitch(event.currentTarget.checked)
+                  }
+                />
+                <span>
+                  <strong>账号变更后自动重启 Codex 客户端</strong>
+                  <small>
+                    添加或切换账号成功后关闭并重新打开官方客户端；新版 ChatGPT 客户端的独立登录会话可能仍需手动确认。
+                  </small>
+                </span>
+              </label>
+              <button
+                type="button"
+                onClick={() => void handleRestartCodexClient()}
+                disabled={Boolean(switchingAccountKey) || isRestartingCodexClient}
+              >
+                {isRestartingCodexClient ? "重启中..." : "立即重启 Codex 客户端"}
+              </button>
+            </div>
+          )}
+          <label className="switch-row">
+            <input type="checkbox" checked={horizontal} onChange={e => {
+              localStorage.setItem("ui.horizontal", String(e.target.checked));
+              setHorizontal(e.target.checked);
+            }} />横向悬浮胶囊
+          </label>
+          <strong>系统通知</strong>
+          {(["low", "reset"] as const).map(kind => (
+            <label className="switch-row" key={kind}>
+              <input type="checkbox" checked={alerts[kind]} onChange={event => {
+                const enabled = event.currentTarget.checked;
+                localStorage.setItem("quota." + kind, String(enabled));
+                setAlerts(old => ({ ...old, [kind]: enabled }));
+              }} />
+              <span>{kind === "low" ? "当前账号剩余 10% 和 5% 时提醒" : "其他账号额度重置并恢复后提醒"}</span>
+            </label>
+          ))}
+          <button className="chip" disabled={testStatus === "发送中"} onClick={async () => {
+            setTestStatus("发送中");
+            try {
+              await invoke("notify_quota", { title: "Codex 通知测试", body: "这是测试通知，不代表实际额度变化。" });
+              setTestStatus("已提交给系统，未看到横幅请检查通知权限。");
+            } catch { setTestStatus("发送失败，请检查系统通知权限。"); }
+          }}>发送测试通知</button>
+          <small role="status">{testStatus}</small>
+          {alertError && <small>通知发送失败，请检查系统通知权限。</small>}
+        </section>
+      )}
+      {page === "more" && !historyNotice && (
+        <button disabled={!isConnected || navigationLocked}
+          onClick={() => setHistoryRecoveryOpen(!historyRecoveryOpen)}>
+          {historyRecoveryOpen ? "收起聊天记录" : "查找聊天与恢复归档"}
+        </button>
+      )}
+      {page === "more" && isConnected && activeConnectionIsApi ? (
         <section className="panel api-billing-panel">
           <div className="section-header">
             <div>
@@ -3812,7 +4019,7 @@ function App() {
         </section>
       ) : null}
 
-      {isConnected && !activeConnectionIsApi ? (
+      {page === "more" && isConnected && !activeConnectionIsApi ? (
         <section className="panel">
         <div className="section-header">
           <div>
@@ -3951,18 +4158,18 @@ function App() {
           <h2>聊天记录需要检查</h2>
           <p className="error-text">{historyNotice}</p>
           <div className="action-row">
-            <button type="button" disabled={!isConnected || Boolean(switchingAccountKey) || isHistoryBusy}
-              onClick={() => setHistoryRecoveryOpen(!historyRecoveryOpen)}>
-              {historyRecoveryOpen ? "收起找回工具" : "找回记录"}
+            <button type="button" disabled={!isConnected || navigationLocked}
+              onClick={() => { navigate("more"); setHistoryRecoveryOpen(page !== "more" || !historyRecoveryOpen); }}>
+              {page === "more" && historyRecoveryOpen ? "收起找回工具" : "找回记录"}
             </button>
-            <button type="button" disabled={Boolean(switchingAccountKey) || isHistoryBusy}
+            <button type="button" disabled={navigationLocked}
               onClick={() => { setHistoryNotice(null); setHistoryRecoveryOpen(false); }}>已了解，关闭提示</button>
           </div>
           {!isConnected ? <p className="section-note">重新连接后可打开找回工具。</p> : null}
         </section>
       ) : null}
 
-      {historyNotice && historyRecoveryOpen && isConnected && clientRef.current ? (
+      {page === "more" && historyRecoveryOpen && isConnected && clientRef.current ? (
         <ThreadHistory
           client={clientRef.current}
           busy={Boolean(switchingAccountKey) || Boolean(accountLoginFlow) || isStartingAccountLogin || isRestartingCodexClient}
@@ -3975,11 +4182,11 @@ function App() {
         />
       ) : null}
 
-      {isConnected ? (
-        <section className="panel">
+      {page === "board" && isConnected ? (
+        <section className="panel board-panel">
         <div className="section-header">
           <div>
-            <p className="section-eyebrow">任务</p>
+
             <h2>状态看板</h2>
           </div>
           <span className="section-note">显示 {visibleThreads.length} 个</span>
@@ -4003,7 +4210,7 @@ function App() {
             ))}
           </select>
           <div className="filter-row">
-            {(["all", "recent", "idle", "systemError"] as const).map((value) => (
+            {(Object.keys(THREAD_FILTER_LABELS) as ThreadFilter[]).map((value) => (
               <button
                 key={value}
                 type="button"
@@ -4190,6 +4397,13 @@ function App() {
         <p className="event-line">最近事件：{formatEventName(lastEvent)}</p>
         </section>
       ) : null}
+      {createPortal(<nav className="dock" aria-label="主导航">
+        {(Object.keys(pages) as Page[]).map(key => (
+          <button key={key} aria-current={page === key ? "page" : undefined}
+            disabled={navigationLocked || (key === "accounts" && !isTauri)}
+            onClick={() => navigate(key)}>{pages[key]}</button>
+        ))}
+      </nav>, document.body)}
         </>
       )}
     </main>

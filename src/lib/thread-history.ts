@@ -8,6 +8,16 @@ export type HistoryClient = {
 
 export type HistoryEntry = { thread: Thread; archived: boolean };
 
+export function selectHistory(entries: HistoryEntry[], scope: string, query: string, providerNames: Record<string, string>) {
+  const needle = query.toLocaleLowerCase();
+  const filtered = entries.filter(({ thread, archived }) =>
+    (scope === "all" || archived === (scope === "archived")) &&
+    [thread.name, thread.preview, thread.id, thread.modelProvider, providerNames[thread.modelProvider], thread.cwd]
+      .join(" ").toLocaleLowerCase().includes(needle),
+  );
+  return { filtered, targets: filtered.filter((entry) => entry.archived) };
+}
+
 export async function listThreadHistory(client: Pick<HistoryClient, "listThreads">) {
   const entries = new Map<string, HistoryEntry>();
   for (const archived of [false, true]) {
