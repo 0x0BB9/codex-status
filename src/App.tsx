@@ -150,10 +150,10 @@ const RESTART_CODEX_CLIENT_AFTER_SWITCH_KEY =
 const APP_THEME_STORAGE_KEY = "codex-status-floater.theme";
 const LAST_RUN_APP_VERSION_KEY = "codex-status-floater.lastRunAppVersion";
 const PENDING_APP_UPDATE_KEY = "codex-status-floater.pendingAppUpdate";
-const CURRENT_RELEASE_VERSION = "0.1.27";
+const CURRENT_RELEASE_VERSION = "0.1.31";
 const CURRENT_RELEASE_NOTES = [
-  "悬浮时隐藏标题栏，横向倒计时单行显示。",
-  "直连设置移入管理，重启设置移入更多。",
+  "切换账号时，尝试沿用最近活跃 GPT 聊天的模型和推理强度。",
+  "仅同步全局默认值，不改写聊天记录。",
 ].join("\n");
 
 function normalizeBridgeStatusMessage(status: DesktopBridgeStatus) {
@@ -1366,6 +1366,16 @@ function App() {
   const [privacy, setPrivacy] = useState(() => localStorage.getItem("ui.private") === "true");
   const [horizontal, setHorizontal] = useState(() => localStorage.getItem("ui.horizontal") !== "false");
   const [testStatus, setTestStatus] = useState("");
+  const [mcpOn, setMcpOn] = useState(false);
+  const [mcpSaving, setMcpSaving] = useState(false);
+  const [mcpMessage, setMcpMessage] = useState("");
+  useEffect(() => {
+    if (!isTauri) return;
+    setMcpSaving(true);
+    void invoke<boolean>("mcp_startup").then(setMcpOn)
+      .catch(error => setMcpMessage(String(error)))
+      .finally(() => setMcpSaving(false));
+  }, [isTauri]);
   const [isFloatingDimmed, setIsFloatingDimmed] = useState(false);
   const [isLaunching, setIsLaunching] = useState(false);
   const [isStartingAccountLogin, setIsStartingAccountLogin] = useState(false);
@@ -2440,7 +2450,7 @@ function App() {
     }
   });
 
-  const handleSwitchAccount = useEffectEvent(async (accountKey: string) => {
+  const handleSwitchAccount = useEffectEvent(async (accountKey: string, viaMcp = false) => {
     if (!isTauri || switchingAccountKey || isRestartingCodexClient || isHistoryBusy) {
       return;
     }
@@ -2490,7 +2500,11 @@ function App() {
       }
       await ensureFileAuthCredentialsStore();
       await disconnectClient("Reconnecting");
-      const result = await switchLocalCodexAccount(accountKey);
+      const recent = previousHistory.find(({ archived, thread }) =>
+        !archived && thread.modelProvider === "openai" &&
+        ["vscode", "appServer", "cli"].includes(String(thread.source)) &&
+        thread.updatedAt * 1000 >= Date.now() - 30 * 60_000);
+      const result = await switchLocalCodexAccount(accountKey, recent?.thread.path ?? null);
       accountWasReplaced = true;
       setAuthRegistry(result.registry);
       setLastEvent("account/switched");
@@ -2604,8 +2618,12 @@ function App() {
         }
       };
       await verifyHistory("切换后", true);
+      if (previousAccountKey) {
+        try { localStorage.setItem("previousAccountKey", previousAccountKey); } catch { /* optional history */ }
+      }
 
       if (restartCodexClientAfterSwitch) {
+        if (viaMcp) await new Promise(resolve => window.setTimeout(resolve, 3000));
         const restarted = await handleRestartCodexClient();
         if (restarted) {
           await new Promise((resolve) => window.setTimeout(resolve, 2000));
@@ -3086,6 +3104,56 @@ function App() {
   const quotas = useAccountQuotas(authRegistry, quotaPaused,
     !liveQuotaMatches && !isBusy && !activeConnectionIsApi);
   const { ordered, recommended } = rankAccounts(authAccounts, activeAuthKey, quotas.results);
+  const acceptMcp = useEffectEvent(async (key: string, from: string | null) => {
+    if (!mcpOn || navigationLocked || mcpSaving || activeAuthKey !== from || key === from) return;
+    const target = authAccounts.find(a => a.account_key === key);
+    if (!target || target.invalid_at || quotas.results[key]?.needsLogin) return;
+    await handleSwitchAccount(key, true);
+  });
+  const publishMcp = useEffectEvent(async () => {
+    if (!authRegistry || !mcpOn) return;
+    const ids = authAccounts.map(a => {
+      const key = "mcp.id." + a.account_key;
+      const id = localStorage.getItem(key) || crypto.randomUUID();
+      if (!localStorage.getItem(key)) localStorage.setItem(key, id);
+      return id;
+    });
+    const idFor = (key: string | null | undefined) => ids[authAccounts.findIndex(a => a.account_key === key)] ?? null;
+    const accounts = authAccounts.map((a, index) => {
+      const active = a.account_key === activeAuthKey;
+      const saved = quotas.results[a.account_key];
+      const live = active && liveQuotaMatches;
+      const windows = live ? globalPrimaryUsage.windows : saved?.error ? [] : saved?.windows ?? [];
+      const name = getAuthAccountTitle(a);
+      return {
+        id: ids[index], name: privacy || name.includes("@") || isApiConnectionAccount(a) ? "账号" + (index + 1) : name,
+        active, kind: isApiConnectionAccount(a) ? "api" : "chatgpt",
+        invalid: Boolean(a.invalid_at || (!live && saved?.needsLogin)),
+        quotas: windows.flatMap(w => !w || (w.resetsAt && w.resetsAt * 1000 <= Date.now()) ? [] :
+          [{ minutes: w.windowDurationMins, remaining: clamp(100 - w.usedPercent, 0, 100), reset: w.resetsAt }]),
+      };
+    });
+    const target = await invoke<string | null>("mcp_exchange", { snapshot: {
+      accounts, current: idFor(activeAuthKey), previous: idFor(localStorage.getItem("previousAccountKey")),
+      recommended: idFor(recommended), busy: navigationLocked || mcpSaving, directSwitch: true,
+    } });
+    if (!target) return;
+    const index = ids.indexOf(target);
+    if (index >= 0) await acceptMcp(authAccounts[index].account_key, activeAuthKey);
+  });
+  useEffect(() => {
+    if (!mcpOn) return;
+    let running = false;
+    const tick = () => {
+      if (running) return;
+      running = true;
+      void publishMcp().catch(() => setMcpMessage("MCP 同步失败，请重新启用。"))
+        .finally(() => { running = false; });
+    };
+    tick();
+    const timer = window.setInterval(tick, 2000);
+    return () => window.clearInterval(timer);
+  }, [mcpOn]);
   const [alerts, setAlerts] = useState(() => ({
     low: localStorage.getItem("quota.low") !== "false",
     reset: localStorage.getItem("quota.reset") !== "false",
@@ -3975,6 +4043,22 @@ function App() {
               setHorizontal(e.target.checked);
             }} />横向悬浮胶囊
           </label>
+          {isTauri && <label className="switch-row">
+            <input type="checkbox" checked={mcpOn} disabled={navigationLocked || mcpSaving}
+              onChange={async e => {
+                const enable = e.target.checked;
+                setMcpSaving(true);
+                try {
+                  setMcpOn(await invoke<boolean>("mcp_config", { enable }));
+                  setMcpMessage("已更新 config.toml，请重启 Codex 加载配置。");
+                } catch (error) { setMcpMessage(String(error)); }
+                finally { setMcpSaving(false); }
+              }} />
+            <span><strong>Codex MCP</strong>
+              <small>对话可查询账号和额度，明确请求后直接切换，可能重启 Codex。隐私模式可隐藏名称。</small>
+              {mcpMessage && <small role="status">{mcpMessage}</small>}
+            </span>
+          </label>}
           <strong>系统通知</strong>
           {(["low", "reset"] as const).map(kind => (
             <label className="switch-row" key={kind}>

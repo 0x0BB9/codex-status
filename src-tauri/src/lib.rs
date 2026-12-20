@@ -25,6 +25,8 @@ use toml_edit::{value, DocumentMut, Item, Table};
 #[cfg(test)]
 mod history_bridge;
 mod account_quota;
+mod mcp;
+mod turn_settings;
 
 const MAIN_WINDOW_LABEL: &str = "main";
 #[cfg(target_os = "macos")]
@@ -1919,7 +1921,7 @@ fn log_app_error(scope: String, message: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn switch_local_codex_account(account_key: String) -> Result<AccountSwitchResult, String> {
+fn switch_local_codex_account(account_key: String, recent_path: Option<String>) -> Result<AccountSwitchResult, String> {
     let mut registry = read_registry()?;
     let previous_registry = registry.clone();
     let account_index = registry
@@ -1949,6 +1951,15 @@ fn switch_local_codex_account(account_key: String) -> Result<AccountSwitchResult
         .as_ref()
         .and_then(|path| fs::read(path).ok());
 
+    let baseline_config = if current_is_api {
+        None
+    } else {
+        previous_config.as_deref().and_then(|bytes| {
+            let path = history_source_path(&codex_home().ok()?, Path::new(recent_path.as_ref()?)).ok()?;
+            turn_settings::apply(bytes, &path)
+        })
+    };
+    let gpt_config = baseline_config.as_ref().or(previous_config.as_ref());
     let (next_auth, next_config) = if is_api_connection(&target_account) {
         let secret_id = target_account
             .secret_id
@@ -1959,7 +1970,7 @@ fn switch_local_codex_account(account_key: String) -> Result<AccountSwitchResult
         if !current_is_api {
             write_private_file(
                 &baseline_path,
-                previous_config.as_deref().unwrap_or_default(),
+                gpt_config.map(Vec::as_slice).unwrap_or_default(),
             )?;
         }
         let baseline = fs::read_to_string(&baseline_path)
@@ -1985,7 +1996,7 @@ fn switch_local_codex_account(account_key: String) -> Result<AccountSwitchResult
             fs::read(chatgpt_config_snapshot_path()?)
                 .map_err(|_| "找不到 ChatGPT 配置快照，已停止切换。".to_string())?
         } else {
-            previous_config.clone().unwrap_or_default()
+            gpt_config.cloned().unwrap_or_default()
         };
         let config =
             retain_saved_provider_definitions(&String::from_utf8_lossy(&config), &registry)?;
@@ -2408,6 +2419,10 @@ fn set_thread_board_metadata(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--floater-mcp")) {
+        mcp::serve();
+        return;
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
             show_main_window(app);
@@ -2458,6 +2473,9 @@ pub fn run() {
             read_desktop_bridge_status,
             read_codex_reset_credits,
             notify_quota,
+            mcp::mcp_config,
+            mcp::mcp_startup,
+            mcp::mcp_exchange,
             account_quota::read_saved_account_quota,
             list_thread_board_metadata,
             log_app_error,

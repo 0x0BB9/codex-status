@@ -87,9 +87,10 @@ export async function saveCurrentCodexAccount(alias?: string) {
   });
 }
 
-export async function switchLocalCodexAccount(accountKey: string) {
+export async function switchLocalCodexAccount(accountKey: string, recentPath: string | null = null) {
   return invoke<AccountSwitchResult>("switch_local_codex_account", {
     accountKey,
+    recentPath,
   });
 }
 

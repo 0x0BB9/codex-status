@@ -2,6 +2,16 @@
 
 [English](README.md) | 简体中文
 
+## 在 Codex 对话中切换账号
+
+正式版首次启动时默认注册 MCP，请重启 Codex 并保持浮窗运行。可在「更多 → Codex MCP」关闭，之后启动会保留关闭状态。使用内置程序的 `--floater-mcp` 标准输入输出模式，不监听网络端口。开关会同步修改 Codex 主配置及已有的 ChatGPT 配置快照中的 `mcp_servers.codex_status_floater`，卸载或移动应用前请先关闭。
+
+- 「查看当前账号和所有账号额度」：`get_current_account`、`list_accounts`、`get_quotas`。返回浮窗最近读取的额度，不是即时强制刷新。未知不等于用完。
+- 「推荐一个备用账号」：`recommend_account`。按五小时剩余额度优先，周额度用于同分比较。
+- 「帮我切换到某个账号」：先查询列表，再用返回的 id 调用 `switch_account`。上一次成功切换后可用 `switch_previous` 回切。
+
+对话可读取显示名称、匿名 ID、连接类型及额度；使用隐私模式可改为编号。状态快照临时存放在 Codex 目录下的 `status-floater/mcp-view.json`，不含密钥或登录令牌。明确指定目标后无需操作浮窗。目标不明确时应先在聊天里确认。切换工具要求调用方传入 `confirmed: true`，这不是身份验证，只应接入可信客户端。验证成功后若开启自动重启，会等待 3 秒再重启 Codex。请先保存工作。
+
 Codex Status Floater 是一个基于 Tauri 的轻量悬浮状态看板，主要解决两个问题：
 
 - 随时查看当前 ChatGPT / Codex 使用额度
