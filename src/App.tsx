@@ -150,10 +150,10 @@ const RESTART_CODEX_CLIENT_AFTER_SWITCH_KEY =
 const APP_THEME_STORAGE_KEY = "codex-status-floater.theme";
 const LAST_RUN_APP_VERSION_KEY = "codex-status-floater.lastRunAppVersion";
 const PENDING_APP_UPDATE_KEY = "codex-status-floater.pendingAppUpdate";
-const CURRENT_RELEASE_VERSION = "0.1.31";
+const CURRENT_RELEASE_VERSION = "0.1.32";
 const CURRENT_RELEASE_NOTES = [
-  "切换账号时，尝试沿用最近活跃 GPT 聊天的模型和推理强度。",
-  "仅同步全局默认值，不改写聊天记录。",
+  "启动时及每 6 小时检查小工具更新。",
+  "发现新版时，点击版本号旁的绿色箭头更新。",
 ].join("\n");
 
 function normalizeBridgeStatusMessage(status: DesktopBridgeStatus) {
@@ -2036,7 +2036,8 @@ function App() {
 
   const checkForAppUpdate = useEffectEvent(
     async (options: { silent?: boolean } = {}) => {
-      if (!isTauri || isCheckingForUpdateRef.current) {
+      if (!isTauri || isCheckingForUpdateRef.current ||
+          appUpdate.phase === "downloading" || appUpdate.phase === "installing") {
         return;
       }
 
@@ -2051,12 +2052,17 @@ function App() {
       }
 
       try {
-        if (appUpdateRef.current) {
-          await appUpdateRef.current.close();
-          appUpdateRef.current = null;
-        }
-
+        const previous = appUpdateRef.current;
         const update = await check({ timeout: 15_000 });
+        // A download may have started while the background request was in flight.
+        if (previous !== appUpdateRef.current) {
+          await update?.close();
+          return;
+        }
+        if (previous) {
+          appUpdateRef.current = null;
+          void previous.close().catch(() => {});
+        }
         if (!update) {
           setAppUpdate({
             error: null,
@@ -2120,6 +2126,7 @@ function App() {
     }
 
     let downloaded = 0;
+    appUpdateRef.current = null;
     let total: number | null = null;
     setAppUpdate((current) => ({
       ...current,
@@ -2163,6 +2170,7 @@ function App() {
       await relaunch();
     } catch (error) {
       window.localStorage.removeItem(PENDING_APP_UPDATE_KEY);
+      void update.close().catch(() => {});
       setAppUpdate((current) => ({
         ...current,
         error: getErrorMessage(
@@ -2895,9 +2903,13 @@ function App() {
     const timer = window.setTimeout(() => {
       void checkForAppUpdate({ silent: true });
     }, 2_000);
+    const interval = window.setInterval(() => {
+      void checkForAppUpdate({ silent: true });
+    }, 6 * 60 * 60 * 1000);
 
     return () => {
       window.clearTimeout(timer);
+      window.clearInterval(interval);
       if (appUpdateRef.current) {
         void appUpdateRef.current.close();
         appUpdateRef.current = null;
@@ -3249,6 +3261,7 @@ function App() {
             {appVersion ? (
               <button
                 className={`app-version update-${appUpdate.phase}`}
+                aria-label={appUpdate.phase === "available" ? `当前 v${appVersion}，点击更新至 v${appUpdate.version}` : undefined}
                 disabled={
                   appUpdate.phase === "checking" ||
                   appUpdate.phase === "downloading" ||
@@ -3267,7 +3280,13 @@ function App() {
                 {appUpdate.phase === "checking"
                   ? "检查中"
                   : appUpdate.phase === "available"
-                    ? `有新版 v${appUpdate.version}`
+                    ? <>
+                        v{appVersion}
+                        <svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16">
+                          <circle cx="8" cy="8" r="8" fill="currentColor" />
+                          <path d="M8 4v8M4.5 8 8 4.5 11.5 8" fill="none" stroke="white" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+                        </svg>
+                      </>
                     : appUpdate.phase === "downloading"
                       ? appUpdate.progress === null
                         ? "下载中"
@@ -3409,16 +3428,13 @@ function App() {
         </section>
       ) : null}
 
-      {appUpdate.phase === "available" ||
-      appUpdate.phase === "downloading" ||
+      {appUpdate.phase === "downloading" ||
       appUpdate.phase === "installing" ||
       appUpdate.phase === "error" ? (
         <section className={`update-banner update-banner-${appUpdate.phase}`}>
           <div>
             <strong>
-              {appUpdate.phase === "available"
-                ? `Codex 状态 v${appUpdate.version}`
-                : appUpdate.phase === "downloading"
+              {appUpdate.phase === "downloading"
                   ? "正在下载新版"
                   : appUpdate.phase === "installing"
                     ? "正在安装新版"
@@ -3427,24 +3443,16 @@ function App() {
             <p>
               {appUpdate.error
                 ? appUpdate.error
-                : appUpdate.phase === "available"
-                  ? CAN_INSTALL_APP_UPDATE
-                    ? "可以直接在应用内下载、安装并自动重启。"
-                    : "将打开 GitHub Release 下载页面。"
-                  : appUpdate.phase === "downloading"
+                : appUpdate.phase === "downloading"
                     ? appUpdate.progress === null
                       ? "正在获取安装包，请保持网络连接。"
                       : `安装包已下载 ${appUpdate.progress}%。`
                     : "安装程序即将接管，应用会自动重新启动。"}
             </p>
           </div>
-          {appUpdate.phase === "available" || appUpdate.phase === "error" ? (
+          {appUpdate.phase === "error" ? (
             <button className="primary" type="button" onClick={() => void handleAppUpdate()}>
-              {appUpdate.phase === "error"
-                ? "重试"
-                : CAN_INSTALL_APP_UPDATE
-                  ? "立即更新"
-                  : "前往下载"}
+              重试
             </button>
           ) : null}
         </section>

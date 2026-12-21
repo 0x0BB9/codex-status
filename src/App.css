@@ -816,6 +816,10 @@ code {
 }
 
 .app-version.update-available {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding-right: 2px;
   border-color: rgba(var(--ok-rgb), 0.62);
   color: var(--ok);
   background: rgba(var(--ok-rgb), 0.13);
