@@ -60,17 +60,6 @@ if (versionCheck.status !== 0) {
 }
 
 await mkdir(outputDirectory, { recursive: true });
-const bridgeTarget = path.join(projectRoot, "src-tauri", "target", "bridge");
-const bridge = spawnSync("cargo", [
-  "build", "--release", "--manifest-path", "src-tauri/bridge/Cargo.toml",
-  "--target-dir", bridgeTarget, "--target", target.targetTriple,
-], { cwd: projectRoot, stdio: "inherit" });
-if (bridge.status !== 0) throw bridge.error || new Error("History bridge build failed");
-const suffix = process.platform === "win32" ? ".exe" : "";
-await copyFile(
-  path.join(bridgeTarget, target.targetTriple, "release", "codex-history-bridge" + suffix),
-  path.join(outputDirectory, "codex-history-bridge-" + target.targetTriple + suffix),
-);
 await copyFile(sourcePath, outputPath);
 
 if (process.platform !== "win32") {

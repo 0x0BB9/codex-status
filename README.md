@@ -1,4 +1,4 @@
-# Codex Status Floater
+# Juice
 
 English | [简体中文](README.zh-CN.md)
 
@@ -14,7 +14,7 @@ Packaged builds include the official Codex native binary as a local sidecar, so 
 
 - account mode and plan summary
 - saved local Codex accounts with one-click switching
-- imported or manually configured Responses-compatible API connections, switchable alongside Plus accounts
+- switching between official ChatGPT accounts only
 - invalid-account markers with re-login and safe deletion for inactive accounts
 - short-window and long-window usage, reset times, and available reset-credit expirations
 - recent threads sorted by latest activity
@@ -38,11 +38,7 @@ The app implements local account switching itself. It does not require `codex-au
 - Switching to a Plus account first saves the active account's latest tokens, replaces `auth.json`, then restarts app-server and verifies the existing login without forcing refresh-token rotation.
 - Failed verification automatically restores the previous account instead of leaving Codex signed out.
 - Failed target accounts are marked for re-login. A successful official login clears the marker, while inactive accounts can be deleted after confirmation.
-- API keys are stored long-term in macOS Keychain or Windows Credential Manager; the registry stores only a last-four-character hint.
-- Activating an API connection preserves the Plus login and switches the provider and model catalog. Switching back restores the GPT configuration while retaining key-free definitions required by older chats.
-- Restart the official client from the floater after switching connections. The bridge lists chats across providers and checks history without modifying it. To resume or fork a chat from another provider, switch back to its original connection or start a new chat.
-- While the compatibility bridge is active, the floater shows the desktop task's working, retrying, failed, and completed states, including retry progress for overloaded services.
-- While an API connection is active, its key is copied only into the user-readable provider configuration; connection backups redact that bearer token.
+- Legacy API profiles are inactive. Juice preserves stored credentials and does not reroute old conversations.
 - History protection runs during account switching. An issue reveals a recovery entry for cross-provider records, message viewing, JSON export, and confirmed unarchiving; there is no permanent history panel.
 - Before switching, the app backs up readable local conversation files. It checks thread IDs, provider bindings, and newly archived records after switching and again after a successful desktop restart, reporting history issues separately from authentication failures.
 - The account panel can restart the official Codex desktop client on macOS or Windows after a verified switch. Newer ChatGPT desktop builds may keep a separate host session that still needs confirmation inside the official client.

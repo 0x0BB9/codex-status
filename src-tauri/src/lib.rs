@@ -26,7 +26,6 @@ use toml_edit::{value, DocumentMut, Item, Table};
 mod history_bridge;
 mod account_quota;
 mod mcp;
-mod turn_settings;
 
 const MAIN_WINDOW_LABEL: &str = "main";
 #[cfg(target_os = "macos")]
@@ -36,7 +35,6 @@ const CODEX_DESKTOP_PROCESS_NAMES: [&str; 2] = ["ChatGPT", "Codex"];
 const TRAY_MENU_TOGGLE: &str = "toggle-window";
 const TRAY_MENU_QUIT: &str = "quit";
 const RESET_CREDITS_URL: &str = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits";
-const API_KEYRING_SERVICE: &str = "io.github.codexstatus.floater.api-connections";
 const API_PROVIDER_PREFIX: &str = "status_floater_api_";
 const MAX_AUTH_BYTES: u64 = 256 * 1024;
 const MAX_QUOTA_RESPONSE_BYTES: u64 = 1024 * 1024;
@@ -100,25 +98,6 @@ struct AuthStorageConfigResult {
     backup_path: Option<String>,
     changed: bool,
     config_path: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SaveApiConnectionParams {
-    profile_id: Option<String>,
-    label: String,
-    api_key: String,
-    base_url: String,
-    model: String,
-    workspace_name: Option<String>,
-    workspace_id: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ApiConnectionTestResult {
-    model_count: usize,
-    model_found: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -243,9 +222,13 @@ struct HistoryBackupEntry {
 
 #[derive(Serialize)]
 struct HistoryBackupResult {
+    protected: Vec<String>,
+    variants: std::collections::HashMap<String,String>,
+    retained: usize,
     directory: String,
     copied: usize,
     skipped: Vec<String>,
+    newly_unreadable: usize,
 }
 
 fn history_source_path(home: &Path, path: &Path) -> Result<PathBuf, String> {
@@ -262,11 +245,66 @@ fn history_source_path(home: &Path, path: &Path) -> Result<PathBuf, String> {
     Ok(source)
 }
 
+// Normal rollouts append. If metadata changed, compare the ordered message bodies instead.
+fn history_preserved(before: &[u8], after: &[u8]) -> bool {
+    if after.starts_with(before) { return true; }
+    fn messages(bytes: &[u8]) -> Option<Vec<Value>> {
+        let mut out = Vec::new();
+        for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+            let row: Value = serde_json::from_slice(line).ok()?;
+            let item = &row["payload"];
+            match item["type"].as_str() {
+                Some("message") => out.push(serde_json::json!([item["role"], item["content"]])),
+                Some("user_message" | "agent_message") => out.push(serde_json::json!([item["type"], item["message"]])),
+                _ => {}
+            }
+        }
+        Some(out)
+    }
+    match (messages(before), messages(after)) {
+        (Some(old), Some(new)) if !old.is_empty() => new.starts_with(&old),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn check_history_bodies() {
+    let message = |s: &str| format!("{}\n", serde_json::json!({"payload":{"type":"message","role":"user","content":s}}));
+    let old = message("A") + &message("B") + &message("C");
+    assert!(history_preserved(old.as_bytes(), (old.clone() + &message("D")).as_bytes()));
+    assert!(!history_preserved(old.as_bytes(), (message("A") + &message("C")).as_bytes()));
+    assert!(!history_preserved(old.as_bytes(), old.replace("\"C\"", "\"D\"").as_bytes()));
+}
+
+#[tauri::command]
+async fn verify_thread_content(entries: Vec<HistoryBackupEntry>, variants: std::collections::HashMap<String,String>) -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let home = codex_home()?;
+        let mut changed = 0;
+        for entry in entries {
+            validate_history_id(&entry.id)?;
+            let suffix = variants.get(&entry.id).map(String::as_str).unwrap_or("latest");
+            validate_history_id(suffix)?;
+            let backup = home.join("status-floater/history-backups").join(format!("{}.{suffix}.jsonl", entry.id));
+            let path = entry.path.as_deref().and_then(|p| history_source_path(&home, Path::new(p)).ok());
+            let intact = path.and_then(|p| fs::read(p).ok()).is_some_and(|current| {
+                fs::read(backup).is_ok_and(|old| history_preserved(&old, &current))
+            });
+            if !intact { changed += 1; }
+        }
+        Ok::<usize, String>(changed)
+    }).await.map_err(|e| e.to_string())?
+}
+
 fn backup_thread_history_at_home(
     home: &Path,
     entries: &[HistoryBackupEntry],
 ) -> Result<HistoryBackupResult, String> {
     let directory = home.join("status-floater/history-backups");
+    let mut protected = Vec::new();
+    let mut variants = std::collections::HashMap::new();
+    let mut retained = 0;
     let mut copied = 0;
     let mut skipped = Vec::new();
     for entry in entries {
@@ -290,17 +328,47 @@ fn backup_thread_history_at_home(
             write_private_file(&initial, &content)?;
         }
         let latest = directory.join(format!("{}.latest.jsonl", entry.id));
-        if fs::read(&latest).ok().as_deref() != Some(content.as_slice()) {
+        let previous = match fs::read(&latest) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("读取已有聊天备份失败：{e}")),
+        };
+        protected.push(entry.id.clone());
+        if previous.as_ref().is_some_and(|old| content.len() < old.len() || !history_preserved(old, &content)) {
+            // Keep divergent rollouts separate without overwriting the longer baseline.
+            let suffix = format!("branch-{}", stable_hash(&String::from_utf8_lossy(&content)));
+            let path = directory.join(format!("{}.{suffix}.jsonl", entry.id));
+            if !path.exists() {
+                write_private_file(&path, &content)?;
+            } else if fs::read(&path).ok().as_deref() != Some(content.as_slice()) {
+                return Err("备份分支冲突，已停止切换。".into());
+            }
+            variants.insert(entry.id.clone(), suffix);
+            retained += 1;
+            continue;
+        }
+        if previous.as_deref() != Some(content.as_slice()) {
             write_private_file(&latest, &content)?;
         }
         copied += 1;
     }
+    let previous: std::collections::HashSet<String> = fs::read(directory.join("last-skipped.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    let newly_unreadable = skipped.iter().filter(|id| {
+        !previous.contains(*id) && directory.join(format!("{id}.latest.jsonl")).is_file()
+    }).count();
     write_json_file(&directory.join("last-switch.json"), &entries)?;
     write_json_file(&directory.join("last-skipped.json"), &skipped)?;
     Ok(HistoryBackupResult {
+        protected,
+        variants,
+        retained,
         directory: directory.display().to_string(),
         copied,
         skipped,
+        newly_unreadable,
     })
 }
 
@@ -321,10 +389,6 @@ fn chatgpt_config_snapshot_path() -> Result<PathBuf, String> {
 
 fn connection_backups_dir() -> Result<PathBuf, String> {
     Ok(floater_state_dir()?.join("connection-backups"))
-}
-
-fn api_model_catalogs_dir() -> Result<PathBuf, String> {
-    Ok(floater_state_dir()?.join("model-catalogs"))
 }
 
 fn read_registry() -> Result<StoredCodexRegistry, String> {
@@ -724,7 +788,7 @@ fn stable_hash(input: &str) -> String {
 }
 
 fn is_api_connection(account: &StoredCodexAccount) -> bool {
-    account.connection_kind.as_deref() == Some("api")
+    account.connection_kind.as_deref() == Some("api") || account.account_key.starts_with("api-key::") || account.account_key.starts_with("api-profile::")
 }
 
 fn active_account_is_api(registry: &StoredCodexRegistry) -> bool {
@@ -755,153 +819,6 @@ fn config_selects_api_connection(
                 is_api_connection(account) && account.provider_id.as_deref() == Some(provider_id)
             })
     }))
-}
-
-fn api_secret_entry(secret_id: &str) -> Result<keyring::Entry, String> {
-    keyring::Entry::new(API_KEYRING_SERVICE, secret_id)
-        .map_err(|_| "无法访问系统凭据库。".to_string())
-}
-
-fn store_api_secret(secret_id: &str, api_key: &str) -> Result<(), String> {
-    api_secret_entry(secret_id)?
-        .set_password(api_key)
-        .map_err(|_| "无法将 API Key 保存到系统凭据库。".to_string())
-}
-
-fn read_api_secret(secret_id: &str) -> Result<String, String> {
-    api_secret_entry(secret_id)?
-        .get_password()
-        .map_err(|_| "系统凭据库中找不到该连接的 API Key，请重新导入。".to_string())
-}
-
-fn delete_api_secret(secret_id: &str) -> Result<(), String> {
-    match api_secret_entry(secret_id)?.delete_credential() {
-        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-        Err(_) => Err("无法从系统凭据库删除 API Key。".to_string()),
-    }
-}
-
-fn normalize_optional_text(value: Option<String>, max_chars: usize) -> Option<String> {
-    value
-        .map(|value| value.trim().chars().take(max_chars).collect::<String>())
-        .filter(|value| !value.is_empty())
-}
-
-fn normalize_api_connection_params(
-    params: SaveApiConnectionParams,
-) -> Result<(SaveApiConnectionParams, String), String> {
-    let label = params.label.trim().chars().take(80).collect::<String>();
-    if label.is_empty() {
-        return Err("请填写连接名称。".to_string());
-    }
-
-    let api_key = params.api_key.trim().to_string();
-    if !api_key.is_empty()
-        && (api_key.len() < 8 || api_key.len() > 4096 || api_key.chars().any(char::is_whitespace))
-    {
-        return Err("API Key 格式不正确。".to_string());
-    }
-
-    let mut base_url = reqwest::Url::parse(params.base_url.trim())
-        .map_err(|_| "Base URL 格式不正确。".to_string())?;
-    if base_url.scheme() != "https"
-        || base_url.host_str().is_none()
-        || !base_url.username().is_empty()
-        || base_url.password().is_some()
-        || base_url.query().is_some()
-        || base_url.fragment().is_some()
-    {
-        return Err("Base URL 必须是不含账号、查询参数和片段的 HTTPS 地址。".to_string());
-    }
-    let normalized_path = base_url.path().trim_end_matches('/').to_string();
-    base_url.set_path(if normalized_path.is_empty() {
-        "/"
-    } else {
-        &normalized_path
-    });
-    let base_url = base_url.as_str().trim_end_matches('/').to_string();
-
-    let model = params.model.trim().to_string();
-    if model.is_empty()
-        || model.len() > 160
-        || !model
-            .chars()
-            .all(|character| character.is_ascii_alphanumeric() || "-._/:".contains(character))
-    {
-        return Err("模型 ID 格式不正确。".to_string());
-    }
-
-    let profile_seed = format!(
-        "{}|{}",
-        base_url,
-        params.workspace_id.as_deref().unwrap_or_default().trim()
-    );
-    let generated_profile_id = format!("api-profile::{}", stable_hash(&profile_seed));
-    let normalized = SaveApiConnectionParams {
-        profile_id: params.profile_id,
-        label,
-        api_key,
-        base_url,
-        model,
-        workspace_name: normalize_optional_text(params.workspace_name, 120),
-        workspace_id: normalize_optional_text(params.workspace_id, 160),
-    };
-
-    Ok((normalized, generated_profile_id))
-}
-
-fn configure_api_provider(
-    existing_content: &str,
-    account: &StoredCodexAccount,
-    model_catalog_path: &Path,
-    api_key: &str,
-) -> Result<String, String> {
-    let provider_id = account
-        .provider_id
-        .as_deref()
-        .ok_or_else(|| "API 连接缺少 provider 配置。".to_string())?;
-    let base_url = account
-        .base_url
-        .as_deref()
-        .ok_or_else(|| "API 连接缺少 Base URL。".to_string())?;
-    let model = account
-        .model
-        .as_deref()
-        .ok_or_else(|| "API 连接缺少模型 ID。".to_string())?;
-    let mut document = if existing_content.trim().is_empty() {
-        DocumentMut::new()
-    } else {
-        existing_content
-            .parse::<DocumentMut>()
-            .map_err(|error| format!("Invalid Codex config TOML: {error}"))?
-    };
-
-    document["model"] = value(model);
-    document["model_provider"] = value(provider_id);
-    document["model_catalog_json"] = value(model_catalog_path.display().to_string());
-    document["cli_auth_credentials_store"] = value("file");
-
-    if !document.contains_key("model_providers") {
-        document["model_providers"] = Item::Table(Table::new());
-    }
-    let providers = document["model_providers"]
-        .as_table_mut()
-        .ok_or_else(|| "Codex config 中的 model_providers 不是有效表。".to_string())?;
-    let mut provider = Table::new();
-    provider["name"] = value(
-        account
-            .alias
-            .as_deref()
-            .filter(|value| !value.is_empty())
-            .unwrap_or("API connection"),
-    );
-    provider["base_url"] = value(base_url);
-    provider["wire_api"] = value("responses");
-    provider["requires_openai_auth"] = value(false);
-    provider["experimental_bearer_token"] = value(api_key);
-    providers.insert(provider_id, Item::Table(provider));
-
-    Ok(document.to_string())
 }
 
 fn remove_legacy_bridge_override(document: &mut DocumentMut, root: &Path) -> bool {
@@ -979,65 +896,6 @@ fn retain_saved_provider_definitions(
     Ok(document.to_string())
 }
 
-fn write_history_route(content: &str, connection_key: Option<&str>) -> Result<(), String> {
-    let document = content
-        .parse::<DocumentMut>()
-        .map_err(|error| format!("Invalid Codex config TOML: {error}"))?;
-    let model = document
-        .get("model")
-        .and_then(Item::as_str)
-        .ok_or("当前配置未指定模型，无法启用跟随当前连接。")?;
-    let provider = document
-        .get("model_provider")
-        .and_then(Item::as_str)
-        .unwrap_or("openai");
-    write_json_file(
-        &floater_state_dir()?.join("active-history-route.json"),
-        &serde_json::json!({"model": model, "modelProvider": provider, "connectionKey": connection_key}),
-    )
-}
-
-#[tauri::command]
-fn ensure_history_provider_definitions() -> Result<bool, String> {
-    let snapshot = chatgpt_config_snapshot_path()?;
-    if let Ok(original) = fs::read_to_string(&snapshot) {
-        if let Ok(mut doc) = original.parse::<DocumentMut>() {
-            if remove_legacy_bridge_override(
-                &mut doc,
-                &floater_state_dir()?.join("runtime-bridges"),
-            ) && fs::read_to_string(&snapshot).ok().as_ref() == Some(&original)
-            {
-                write_private_file(&snapshot, doc.to_string().as_bytes())?;
-            }
-        }
-    }
-    let path = codex_config_path()?;
-    if !path.exists() {
-        return Ok(false);
-    }
-    let original =
-        fs::read_to_string(&path).map_err(|error| format!("读取 Codex 配置失败：{error}"))?;
-    let content = retain_saved_provider_definitions(&original, &read_registry()?)?;
-    let changed = content != original;
-    if changed {
-        write_private_file(
-            &floater_state_dir()?.join("config-before-provider-repair.toml"),
-            redact_api_provider_secrets(&original)?.as_bytes(),
-        )?;
-        write_private_file(&path, content.as_bytes())?;
-    }
-    // Route creation is required only when launching the compatibility bridge.
-    if content
-        .parse::<DocumentMut>()
-        .ok()
-        .and_then(|doc| doc.get("model").and_then(Item::as_str).map(str::to_owned))
-        .is_some()
-    {
-        write_history_route(&content, read_registry()?.active_account_key.as_deref())?;
-    }
-    Ok(changed)
-}
-
 fn redact_api_provider_secrets(existing_content: &str) -> Result<String, String> {
     if existing_content.trim().is_empty() {
         return Ok(String::new());
@@ -1058,61 +916,6 @@ fn redact_api_provider_secrets(existing_content: &str) -> Result<String, String>
     }
 
     Ok(document.to_string())
-}
-
-fn api_model_catalog_path(account: &StoredCodexAccount) -> Result<PathBuf, String> {
-    let provider_id = account
-        .provider_id
-        .as_deref()
-        .ok_or_else(|| "API 连接缺少 provider 配置。".to_string())?;
-    if !provider_id
-        .chars()
-        .all(|character| character.is_ascii_alphanumeric() || character == '_')
-    {
-        return Err("API 连接的 provider 标识无效。".to_string());
-    }
-
-    Ok(api_model_catalogs_dir()?.join(format!("{provider_id}.json")))
-}
-
-fn build_api_model_catalog(account: &StoredCodexAccount) -> Result<Value, String> {
-    let model = account
-        .model
-        .as_deref()
-        .ok_or_else(|| "API 连接缺少模型 ID。".to_string())?;
-    let display_name = account
-        .alias
-        .as_deref()
-        .filter(|value| !value.is_empty())
-        .unwrap_or(model);
-
-    Ok(serde_json::json!({
-        "models": [{
-            "slug": model,
-            "display_name": display_name,
-            "description": "Custom Responses API model managed by Codex Status Floater.",
-            "default_reasoning_level": "medium",
-            "supported_reasoning_levels": [],
-            "shell_type": "shell_command",
-            "visibility": "list",
-            "supported_in_api": true,
-            "priority": 1,
-            "base_instructions": "You are a coding assistant. Use the available tools carefully and follow the user's instructions.",
-            "supports_parallel_tool_calls": false,
-            "support_verbosity": false,
-            "truncation_policy": {
-                "mode": "tokens",
-                "limit": 10000
-            },
-            "experimental_supported_tools": []
-        }]
-    }))
-}
-
-fn write_api_model_catalog(account: &StoredCodexAccount) -> Result<PathBuf, String> {
-    let path = api_model_catalog_path(account)?;
-    write_json_file(&path, &build_api_model_catalog(account)?)?;
-    Ok(path)
 }
 
 fn restore_file(path: &Path, content: Option<&[u8]>) -> Result<(), String> {
@@ -1153,59 +956,14 @@ fn backup_connection_state(skip_auth: bool) -> Result<PathBuf, String> {
     Ok(backup_root)
 }
 
-fn auth_contains_chatgpt_tokens(content: &[u8]) -> bool {
-    serde_json::from_slice::<Value>(content)
-        .ok()
-        .and_then(|auth| auth.get("tokens").cloned())
-        .is_some_and(|tokens| tokens.is_object())
-}
-
-fn chatgpt_auth_for_api_switch(
-    registry: &StoredCodexRegistry,
-    current_auth: Option<&[u8]>,
-) -> Result<Vec<u8>, String> {
-    if let Some(current_auth) = current_auth.filter(|auth| auth_contains_chatgpt_tokens(auth)) {
-        return Ok(current_auth.to_vec());
-    }
-
-    let mut candidates = registry
-        .accounts
-        .iter()
-        .filter(|account| !is_api_connection(account))
-        .collect::<Vec<_>>();
-    candidates.sort_by_key(|account| std::cmp::Reverse(account.last_used_at.unwrap_or_default()));
-
-    for account in candidates {
-        let path = account_auth_path(&account.account_key)?;
-        let Ok(content) = fs::read(path) else {
-            continue;
-        };
-        if auth_contains_chatgpt_tokens(&content) {
-            return Ok(content);
-        }
-    }
-
-    current_auth.map(ToOwned::to_owned).ok_or_else(|| {
-        "找不到可保留的 Codex 登录状态，请先登录一个 Plus 账号后再切换 API 连接。".to_string()
-    })
-}
-
 fn derive_account_from_auth(
     auth: &Value,
     registry: &StoredCodexRegistry,
     alias: Option<String>,
 ) -> Result<StoredCodexAccount, String> {
     let now = now_unix_seconds();
-    let auth_mode = value_string(auth, &["auth_mode"])
-        .or_else(|| {
-            if auth.get("OPENAI_API_KEY").is_some() {
-                Some("apiKey")
-            } else {
-                None
-            }
-        })
-        .unwrap_or("chatgpt")
-        .to_string();
+    require_chatgpt_auth(auth)?;
+    let auth_mode = "chatgpt".to_string();
     let account_id = value_string(auth, &["tokens", "account_id"]).map(str::to_string);
     let id_payload = jwt_payload(value_string(auth, &["tokens", "id_token"]));
     let email = id_payload
@@ -1228,14 +986,11 @@ fn derive_account_from_auth(
         registry
             .accounts
             .iter()
-            .find(|account| account.chatgpt_account_id.as_deref() == Some(id.as_str()))
+            .find(|account| !is_api_connection(account)
+                && account.chatgpt_account_id.as_deref() == Some(id.as_str())
+                && !matches!((&account.chatgpt_user_id, &jwt_user_id), (Some(a),Some(b)) if a != b))
             .cloned()
     });
-
-    let openai_api_key = auth
-        .get("OPENAI_API_KEY")
-        .and_then(Value::as_str)
-        .filter(|key| !key.is_empty());
 
     let account_key = existing
         .as_ref()
@@ -1245,10 +1000,7 @@ fn derive_account_from_auth(
                 .as_ref()
                 .map(|id| format!("{}::{id}", jwt_user_id.as_deref().unwrap_or("local")))
         })
-        .or_else(|| openai_api_key.map(|key| format!("api-key::{}", stable_hash(key))))
-        .ok_or_else(|| {
-            "Current ~/.codex/auth.json does not contain ChatGPT tokens or an API key.".to_string()
-        })?;
+        .ok_or_else(|| "未找到 ChatGPT 账号标识。".to_string())?;
 
     let mut account = existing.unwrap_or_else(|| StoredCodexAccount {
         account_key,
@@ -1269,10 +1021,6 @@ fn derive_account_from_auth(
         .filter(|value| !value.is_empty())
     {
         account.alias = Some(alias);
-    }
-
-    if account.email.is_none() && openai_api_key.is_some() {
-        account.email = Some("API Key".to_string());
     }
 
     Ok(account)
@@ -1367,7 +1115,7 @@ fn setup_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     let mut tray = TrayIconBuilder::with_id("codex-status-floater")
         .menu(&menu)
         .show_menu_on_left_click(false)
-        .tooltip("Codex 状态浮窗")
+        .tooltip("Juice浮窗")
         .on_menu_event(|app, event| {
             if event.id() == TRAY_MENU_TOGGLE {
                 toggle_main_window(app);
@@ -1519,25 +1267,9 @@ fn delete_local_codex_account(account_key: String) -> Result<StoredCodexRegistry
         .find(|account| account.account_key == account_key)
         .cloned()
         .ok_or_else(|| "Account is not saved in the local registry.".to_string())?;
+    if is_api_connection(&removed_account) { return Err("旧 API 档案已停用。".into()); }
     remove_inactive_account(&mut registry, &account_key)?;
     write_registry(&registry)?;
-
-    if let Some(secret_id) = removed_account
-        .secret_id
-        .as_deref()
-        .filter(|_| is_api_connection(&removed_account))
-    {
-        if let Err(error) = delete_api_secret(secret_id) {
-            let rollback_error = write_registry(&previous_registry).err();
-            return Err(match rollback_error {
-                Some(rollback_error) => {
-                    format!("{error} 账号列表回滚也失败：{rollback_error}")
-                }
-                None => error,
-            });
-        }
-    }
-
     let account_path = account_auth_path(&account_key)?;
     if account_path.exists() {
         if let Err(error) = fs::remove_file(&account_path) {
@@ -1552,200 +1284,7 @@ fn delete_local_codex_account(account_key: String) -> Result<StoredCodexRegistry
         }
     }
 
-    if is_api_connection(&removed_account) {
-        if let Ok(catalog_path) = api_model_catalog_path(&removed_account) {
-            let _ = fs::remove_file(catalog_path);
-        }
-    }
-
     Ok(registry)
-}
-
-async fn test_api_connection_values(
-    base_url: &str,
-    model: &str,
-    api_key: &str,
-) -> Result<ApiConnectionTestResult, String> {
-    let mut bearer = HeaderValue::from_str(&format!("Bearer {api_key}"))
-        .map_err(|_| "API Key 格式不正确。".to_string())?;
-    bearer.set_sensitive(true);
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent("CodexStatusFloater/0.1")
-        .build()
-        .map_err(|_| "无法初始化 API 连接测试。".to_string())?;
-    let response = client
-        .get(format!("{base_url}/models"))
-        .header(AUTHORIZATION, bearer)
-        .header(ACCEPT, "application/json")
-        .send()
-        .await
-        .map_err(|_| "无法连接 API 服务，请检查网络和 Base URL。".to_string())?;
-
-    match response.status().as_u16() {
-        200..=299 => {}
-        401 | 403 => return Err("API Key 无效或无权访问该工作空间。".to_string()),
-        429 => return Err("API 服务请求频繁或额度不足。".to_string()),
-        status => return Err(format!("API 服务返回 HTTP {status}。")),
-    }
-
-    if response
-        .content_length()
-        .is_some_and(|length| length > MAX_QUOTA_RESPONSE_BYTES)
-    {
-        return Err("模型列表响应过大。".to_string());
-    }
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|_| "读取模型列表失败。".to_string())?;
-    if bytes.len() as u64 > MAX_QUOTA_RESPONSE_BYTES {
-        return Err("模型列表响应过大。".to_string());
-    }
-    let payload: Value =
-        serde_json::from_slice(&bytes).map_err(|_| "模型列表响应格式不兼容。".to_string())?;
-    let models = payload
-        .get("data")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "模型列表响应缺少 data 字段。".to_string())?;
-    let model_found = models
-        .iter()
-        .any(|item| item.get("id").and_then(Value::as_str) == Some(model));
-
-    Ok(ApiConnectionTestResult {
-        model_count: models.len(),
-        model_found,
-    })
-}
-
-#[tauri::command]
-async fn save_api_connection_profile(
-    params: SaveApiConnectionParams,
-) -> Result<StoredCodexRegistry, String> {
-    let (params, generated_profile_id) = normalize_api_connection_params(params)?;
-    let mut registry = read_registry()?;
-    let existing_index = if let Some(profile_id) = params.profile_id.as_deref() {
-        let index = registry
-            .accounts
-            .iter()
-            .position(|account| account.account_key == profile_id)
-            .ok_or_else(|| "API 连接不存在。".to_string())?;
-        if !is_api_connection(&registry.accounts[index]) {
-            return Err("只能用此入口编辑 API 连接。".to_string());
-        }
-        Some(index)
-    } else {
-        registry.accounts.iter().position(|account| {
-            is_api_connection(account)
-                && account.base_url.as_deref() == Some(params.base_url.as_str())
-                && account.workspace_id.as_deref() == params.workspace_id.as_deref()
-        })
-    };
-    let existing_account = existing_index.map(|index| registry.accounts[index].clone());
-    let account_key = existing_account
-        .as_ref()
-        .map(|account| account.account_key.clone())
-        .unwrap_or_else(|| generated_profile_id.clone());
-    let secret_id = existing_account
-        .as_ref()
-        .and_then(|account| account.secret_id.clone())
-        .unwrap_or_else(|| account_key.clone());
-    let provider_id = existing_account
-        .as_ref()
-        .and_then(|account| account.provider_id.clone())
-        .unwrap_or_else(|| format!("{API_PROVIDER_PREFIX}{}", &stable_hash(&account_key)[..12]));
-    // 留空表示沿用系统凭据库中已保存的 Key，方便只调整模型 ID 或连接名称。
-    let api_key = if params.api_key.is_empty() {
-        let stored_secret_id = existing_account
-            .as_ref()
-            .and_then(|account| account.secret_id.clone())
-            .ok_or_else(|| "请输入 API Key。".to_string())?;
-        read_api_secret(&stored_secret_id)?
-    } else {
-        params.api_key.clone()
-    };
-    let test_result = test_api_connection_values(&params.base_url, &params.model, &api_key).await?;
-    if !test_result.model_found {
-        return Err(format!(
-            "连接正常并读取到 {} 个模型，但没有找到目标模型 {}。",
-            test_result.model_count, params.model
-        ));
-    }
-    let previous_secret = read_api_secret(&secret_id).ok();
-    store_api_secret(&secret_id, &api_key)?;
-
-    let key_suffix = api_key
-        .chars()
-        .rev()
-        .take(4)
-        .collect::<String>()
-        .chars()
-        .rev()
-        .collect::<String>();
-    let now = now_unix_seconds();
-    let account = StoredCodexAccount {
-        account_key: account_key.clone(),
-        alias: Some(params.label),
-        email: Some("API Key".to_string()),
-        plan: Some("api".to_string()),
-        auth_mode: Some("apikey".to_string()),
-        connection_kind: Some("api".to_string()),
-        provider_id: Some(provider_id),
-        base_url: Some(params.base_url),
-        model: Some(params.model),
-        workspace_name: params.workspace_name,
-        workspace_id: params.workspace_id,
-        key_hint: Some(format!("...{key_suffix}")),
-        secret_id: Some(secret_id.clone()),
-        created_at: existing_account
-            .as_ref()
-            .and_then(|account| account.created_at)
-            .or(Some(now)),
-        last_used_at: existing_account
-            .as_ref()
-            .and_then(|account| account.last_used_at),
-        invalid_at: None,
-        invalid_reason: None,
-        ..StoredCodexAccount::default()
-    };
-    upsert_account(&mut registry, account.clone());
-    registry.schema_version = Some(registry.schema_version.unwrap_or(5).max(5));
-
-    if let Err(error) = write_registry(&registry) {
-        let _ = match previous_secret {
-            Some(secret) => store_api_secret(&secret_id, &secret),
-            None => delete_api_secret(&secret_id),
-        };
-        return Err(error);
-    }
-    // 同步刷新模型目录，避免配置里的模型与目录 slug 不一致。
-    let _ = write_api_model_catalog(&account);
-
-    Ok(registry)
-}
-
-#[tauri::command]
-async fn test_api_connection_profile(
-    account_key: String,
-) -> Result<ApiConnectionTestResult, String> {
-    let registry = read_registry()?;
-    let account = registry
-        .accounts
-        .iter()
-        .find(|account| account.account_key == account_key && is_api_connection(account))
-        .ok_or_else(|| "API 连接不存在。".to_string())?;
-    let secret_id = account
-        .secret_id
-        .as_deref()
-        .ok_or_else(|| "API 连接缺少凭据引用。".to_string())?;
-    let api_key = read_api_secret(secret_id)?;
-    let base_url = account
-        .base_url
-        .as_deref()
-        .ok_or_else(|| "API 连接缺少 Base URL。".to_string())?;
-    let model = account.model.as_deref().unwrap_or_default();
-    test_api_connection_values(base_url, model, &api_key).await
 }
 
 fn configure_file_auth_credentials_store(existing_content: &str) -> Result<(String, bool), String> {
@@ -1814,21 +1353,6 @@ fn save_current_codex_account(
 ) -> Result<StoredCodexRegistry, String> {
     let mut registry = read_registry()?;
     registry.schema_version = Some(registry.schema_version.unwrap_or(4).max(4));
-
-    if let Some(active_index) = registry
-        .active_account_key
-        .as_deref()
-        .and_then(|active_key| {
-            registry
-                .accounts
-                .iter()
-                .position(|account| account.account_key == active_key && is_api_connection(account))
-        })
-    {
-        registry.accounts[active_index].last_used_at = Some(now_unix_seconds());
-        write_registry(&registry)?;
-        return Ok(registry);
-    }
 
     let auth_path = active_auth_path()?;
     let auth = read_auth_file(&auth_path)?;
@@ -1920,8 +1444,69 @@ fn log_app_error(scope: String, message: String) -> Result<(), String> {
     write_private_file(&path, &content)
 }
 
+#[cfg(test)]
+#[test]
+fn juice_switch_roundtrip() {
+    let dir = std::env::temp_dir().join(format!("juice-roundtrip-{}",std::process::id()));
+    if std::env::var_os("JUICE_FIXTURE_PID").is_none() {
+        fs::create_dir(&dir).unwrap();
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact","juice_switch_roundtrip"])
+            .env("CODEX_HOME",&dir).env("JUICE_FIXTURE_PID",std::process::id().to_string())
+            .output().unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"), "{}",String::from_utf8_lossy(&result.stdout));
+        return;
+    }
+    let pid = std::env::var("JUICE_FIXTURE_PID").unwrap().parse::<u32>().unwrap();
+    let home = std::env::temp_dir().join(format!("juice-roundtrip-{pid}"));
+    assert_eq!(codex_home().unwrap(),home);
+    let config = "model = 'gpt-test'\nmodel_reasoning_effort = 'medium'\n";
+    fs::write(home.join("config.toml"),config).unwrap();
+    let chat = home.join("sessions/test.jsonl");
+    fs::create_dir(home.join("sessions")).unwrap();
+    fs::write(&chat,b"fixture").unwrap();
+    for id in ["a","b"] {
+        let auth = serde_json::json!({"tokens":{"account_id":id,"access_token":"fixture"}});
+        write_json_file(&active_auth_path().unwrap(),&auth).unwrap();
+        save_current_codex_account(None).unwrap();
+    }
+    for id in ["a","b","a"] {
+        let key = format!("local::{id}");
+        switch_local_codex_account(key.clone()).unwrap();
+        assert_eq!(read_auth_file(&active_auth_path().unwrap()).unwrap()["tokens"]["account_id"],id);
+        assert_eq!(read_registry().unwrap().active_account_key,Some(key));
+        assert_eq!(fs::read_to_string(home.join("config.toml")).unwrap(),config);
+        assert_eq!(fs::read(&chat).unwrap(),b"fixture");
+    }
+    let mut registry = read_registry().unwrap();
+    let legacy = "api-profile::old".to_string();
+    registry.accounts.push(StoredCodexAccount {
+        account_key: legacy.clone(),
+        connection_kind: Some("api".into()),
+        ..Default::default()
+    });
+    registry.active_account_key = Some(legacy.clone());
+    write_registry(&registry).unwrap();
+    write_private_file(&chatgpt_config_snapshot_path().unwrap(),config.as_bytes()).unwrap();
+    fs::write(home.join("config.toml"),"model_provider = 'status_floater_api_old'").unwrap();
+    assert!(switch_local_codex_account(legacy.clone()).is_err());
+    switch_local_codex_account("local::b".into()).unwrap();
+    assert!(fs::read_to_string(home.join("config.toml")).unwrap().contains("gpt-test"));
+    assert!(read_registry().unwrap().accounts.iter().any(|a| a.account_key == legacy));
+    assert_eq!(fs::read(&chat).unwrap(), b"fixture");
+}
+
+fn require_chatgpt_auth(auth: &Value) -> Result<(), String> {
+    if auth.get("OPENAI_API_KEY").and_then(Value::as_str).is_some_and(|s| !s.is_empty())
+        || !value_string(auth, &["tokens","access_token"]).is_some_and(|s| !s.is_empty()) {
+        return Err("仅支持 ChatGPT 账号，请使用浏览器登录。".into());
+    }
+    Ok(())
+}
+
 #[tauri::command]
-fn switch_local_codex_account(account_key: String, recent_path: Option<String>) -> Result<AccountSwitchResult, String> {
+fn switch_local_codex_account(account_key: String) -> Result<AccountSwitchResult, String> {
     let mut registry = read_registry()?;
     let previous_registry = registry.clone();
     let account_index = registry
@@ -1930,120 +1515,59 @@ fn switch_local_codex_account(account_key: String, recent_path: Option<String>) 
         .position(|account| account.account_key == account_key)
         .ok_or_else(|| "Account is not saved in the local registry.".to_string())?;
     let target_account = registry.accounts[account_index].clone();
+    if is_api_connection(&target_account) { return Err("第三方 API 连接已停用。".into()); }
     let registry_current_is_api = active_account_is_api(&registry);
     sync_active_account_snapshot(&mut registry)?;
 
     let auth_path = active_auth_path()?;
     let config_path = codex_config_path()?;
-    let previous_auth = fs::read(&auth_path).ok();
-    let previous_config = fs::read(&config_path).ok();
+    let read_optional = |path: &Path| match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.to_string()),
+    };
+    let previous_auth = read_optional(&auth_path)?;
+    let previous_config = read_optional(&config_path)?;
     // config.toml is the runtime source of truth. The registry may already point
     // at ChatGPT when a previous switch stopped after only part of the state changed.
     let current_is_api = config_selects_api_connection(previous_config.as_deref(), &registry)
         .unwrap_or(registry_current_is_api);
-    let route_path = floater_state_dir()?.join("active-history-route.json");
-    let previous_route = fs::read(&route_path).ok();
-    let backup_path = backup_connection_state(current_is_api)?;
-    let target_catalog_path = is_api_connection(&target_account)
-        .then(|| api_model_catalog_path(&target_account))
-        .transpose()?;
-    let previous_target_catalog = target_catalog_path
-        .as_ref()
-        .and_then(|path| fs::read(path).ok());
-
-    let baseline_config = if current_is_api {
-        None
-    } else {
-        previous_config.as_deref().and_then(|bytes| {
-            let path = history_source_path(&codex_home().ok()?, Path::new(recent_path.as_ref()?)).ok()?;
-            turn_settings::apply(bytes, &path)
-        })
-    };
-    let gpt_config = baseline_config.as_ref().or(previous_config.as_ref());
-    let (next_auth, next_config) = if is_api_connection(&target_account) {
-        let secret_id = target_account
-            .secret_id
-            .as_deref()
-            .ok_or_else(|| "API 连接缺少凭据引用。".to_string())?;
-        let api_key = read_api_secret(secret_id)?;
-        let baseline_path = chatgpt_config_snapshot_path()?;
-        if !current_is_api {
-            write_private_file(
-                &baseline_path,
-                gpt_config.map(Vec::as_slice).unwrap_or_default(),
-            )?;
-        }
-        let baseline = fs::read_to_string(&baseline_path)
-            .map_err(|_| "找不到 ChatGPT 配置快照，已停止切换。".to_string())?;
-        let catalog_path = write_api_model_catalog(&target_account)?;
-        let config = retain_saved_provider_definitions(
-            &configure_api_provider(&baseline, &target_account, &catalog_path, &api_key)?,
-            &registry,
-        )?;
-        let auth = chatgpt_auth_for_api_switch(&registry, previous_auth.as_deref())?;
-        (auth, config.into_bytes())
-    } else {
-        let account_path = account_auth_path(&account_key)?;
-        if !account_path.exists() {
-            return Err(format!(
-                "Saved auth snapshot is missing: {}",
-                account_path.display()
-            ));
-        }
-        let auth = fs::read(&account_path)
-            .map_err(|error| format!("Unable to read {}: {error}", account_path.display()))?;
-        let config = if current_is_api {
-            fs::read(chatgpt_config_snapshot_path()?)
-                .map_err(|_| "找不到 ChatGPT 配置快照，已停止切换。".to_string())?
-        } else {
-            gpt_config.cloned().unwrap_or_default()
-        };
-        let config =
-            retain_saved_provider_definitions(&String::from_utf8_lossy(&config), &registry)?;
-        (auth, config.into_bytes())
-    };
-
-    if let Err(error) = write_private_file(&config_path, &next_config)
-        .and_then(|_| write_private_file(&auth_path, &next_auth))
-        .and_then(|_| {
-            write_history_route(&String::from_utf8_lossy(&next_config), Some(&account_key))
-        })
-    {
-        let _ = restore_file(&config_path, previous_config.as_deref());
-        let _ = restore_file(&auth_path, previous_auth.as_deref());
-        let _ = restore_file(&route_path, previous_route.as_deref());
-        if let Some(catalog_path) = target_catalog_path.as_deref() {
-            let _ = restore_file(catalog_path, previous_target_catalog.as_deref());
-        }
-        return Err(error);
+    let next_auth = fs::read(account_auth_path(&account_key)?)
+        .map_err(|_| "目标账号认证快照不存在，请重新登录。".to_string())?;
+    let auth: Value = serde_json::from_slice(&next_auth).map_err(|_| "账号快照格式错误")?;
+    if derive_account_from_auth(&auth, &registry, None)?.account_key != account_key {
+        return Err("目标账号与认证快照不一致，未修改当前账号。".into());
     }
-
-    registry.active_account_key = Some(account_key.clone());
+    let backup_path = backup_connection_state(current_is_api)?;
+    // Only migrate a legacy API configuration; ordinary switches leave model settings intact.
+    let migration = if current_is_api {
+        let original = fs::read_to_string(chatgpt_config_snapshot_path()?)
+            .map_err(|_| "找不到原 ChatGPT 配置，已停止切换。".to_string())?;
+        let restored = retain_saved_provider_definitions(&original, &registry)?;
+        let (config, _) = configure_file_auth_credentials_store(&restored)?;
+        Some(config)
+    } else { None };
+    let config = migration.as_deref().map(str::as_bytes).or(previous_config.as_deref()).unwrap_or_default();
+    let doc = std::str::from_utf8(config).map_err(|_| "配置编码错误")?.parse::<DocumentMut>().map_err(|_| "配置格式错误")?;
+    if doc.get("model_provider").and_then(Item::as_str).is_some_and(|p| p != "openai") {
+        return Err("请先将 Codex 配置恢复为官方 OpenAI 服务商。".into());
+    }
+    registry.active_account_key = Some(account_key);
     registry.active_account_activated_at_ms = Some(now_unix_millis());
     registry.accounts[account_index].last_used_at = Some(now_unix_seconds());
-    if let Err(error) = write_registry(&registry) {
-        let config_rollback = restore_file(&config_path, previous_config.as_deref()).err();
-        let auth_rollback = restore_file(&auth_path, previous_auth.as_deref()).err();
-        let _ = restore_file(&route_path, previous_route.as_deref());
-        let catalog_rollback = target_catalog_path.as_deref().and_then(|catalog_path| {
-            restore_file(catalog_path, previous_target_catalog.as_deref()).err()
-        });
-        let registry_rollback = write_registry(&previous_registry).err();
-        return Err(format!(
-            "{error}{}{}{}{}",
-            config_rollback
-                .map(|error| format!("；配置回滚失败：{error}"))
-                .unwrap_or_default(),
-            auth_rollback
-                .map(|error| format!("；认证回滚失败：{error}"))
-                .unwrap_or_default(),
-            catalog_rollback
-                .map(|error| format!("；模型目录回滚失败：{error}"))
-                .unwrap_or_default(),
-            registry_rollback
-                .map(|error| format!("；账号列表回滚失败：{error}"))
-                .unwrap_or_default(),
-        ));
+    let result = (|| {
+        if let Some(config) = &migration { write_private_file(&config_path, config.as_bytes())?; }
+        write_private_file(&auth_path, &next_auth)?;
+        write_registry(&registry)
+    })();
+    if let Err(error) = result {
+        let mut errors = vec![error];
+        if migration.is_some() {
+            if let Err(e) = restore_file(&config_path, previous_config.as_deref()) { errors.push(e); }
+        }
+        if let Err(e) = restore_file(&auth_path, previous_auth.as_deref()) { errors.push(e); }
+        if let Err(e) = write_registry(&previous_registry) { errors.push(e); }
+        return Err(errors.join("；"));
     }
 
     Ok(AccountSwitchResult {
@@ -2055,89 +1579,6 @@ fn switch_local_codex_account(account_key: String, recent_path: Option<String>) 
 #[tauri::command]
 fn restart_codex_desktop_client() -> Result<(), String> {
     restart_codex_desktop_client_for_platform()
-}
-
-#[tauri::command]
-fn read_desktop_bridge_status() -> Result<Option<serde_json::Value>, String> {
-    let path = floater_state_dir()?.join("desktop-bridge-status.json");
-    if !path.is_file() {
-        return Ok(None);
-    }
-    let content =
-        fs::read_to_string(&path).map_err(|error| format!("读取 Codex 客户端状态失败：{error}"))?;
-    serde_json::from_str(&content)
-        .map(Some)
-        .map_err(|error| format!("解析 Codex 客户端状态失败：{error}"))
-}
-
-struct DesktopHistoryBridge {
-    executable: PathBuf,
-    route: PathBuf,
-    acknowledgement: PathBuf,
-    status: PathBuf,
-}
-
-fn prepare_desktop_history_bridge() -> Result<Option<DesktopHistoryBridge>, String> {
-    if !read_registry()?.accounts.iter().any(is_api_connection) {
-        return Ok(None);
-    }
-    ensure_history_provider_definitions()?;
-    write_history_route(
-        &fs::read_to_string(codex_config_path()?)
-            .map_err(|error| format!("读取当前模型配置失败：{error}"))?,
-        read_registry()?.active_account_key.as_deref(),
-    )?;
-    let executable = std::env::current_exe()
-        .map_err(|error| error.to_string())?
-        .with_file_name(format!(
-            "codex-history-bridge{}",
-            std::env::consts::EXE_SUFFIX
-        ));
-    if !executable.is_file() {
-        return Err("缺少独立历史桥接程序，请重新安装浮窗。".into());
-    }
-    let metadata = fs::metadata(&executable).map_err(|error| error.to_string())?;
-    let identity = stable_hash(&format!(
-        "headless:{}:{}:{:?}",
-        env!("CARGO_PKG_VERSION"),
-        metadata.len(),
-        metadata.modified().ok()
-    ));
-    let directory = floater_state_dir()?.join("runtime-bridges").join(identity);
-    ensure_private_directory(&directory)?;
-    let target = directory.join(if cfg!(windows) {
-        "codex-history-bridge.exe"
-    } else {
-        "codex-history-bridge"
-    });
-    if !target.exists() {
-        let temporary = directory.join(format!("bridge-{}.tmp", now_unix_millis()));
-        fs::copy(executable, &temporary)
-            .map_err(|error| format!("准备历史兼容程序失败：{error}"))?;
-        #[cfg(unix)]
-        fs::set_permissions(&temporary, fs::Permissions::from_mode(0o700))
-            .map_err(|error| error.to_string())?;
-        fs::rename(temporary, &target).map_err(|error| error.to_string())?;
-    }
-    let status = floater_state_dir()?.join("desktop-bridge-status.json");
-    let _ = fs::remove_file(&status);
-    Ok(Some(DesktopHistoryBridge {
-        executable: target,
-        route: floater_state_dir()?.join("active-history-route.json"),
-        acknowledgement: directory.join(format!("activation-{}.json", now_unix_millis())),
-        status,
-    }))
-}
-
-fn verify_desktop_history_bridge(bridge: Option<&DesktopHistoryBridge>) -> Result<(), String> {
-    let Some(bridge) = bridge else { return Ok(()) };
-    for _ in 0..40 {
-        if bridge.acknowledgement.is_file() {
-            return Ok(());
-        }
-        thread::sleep(Duration::from_millis(250));
-    }
-    Err("客户端已启动，但未确认历史兼容连接生效，请勿在旧 API 任务中发送消息；可重新点击“立即重启 Codex 客户端”。".into())
 }
 
 #[cfg(target_os = "macos")]
@@ -2194,6 +1635,7 @@ fn macos_codex_desktop_running() -> Option<bool> {
 
     for process_name in CODEX_DESKTOP_PROCESS_NAMES {
         if let Ok(output) = Command::new("pgrep").args(["-x", process_name]).output() {
+            if !matches!(output.status.code(), Some(0 | 1)) { return None; }
             probe_available = true;
             if output.status.success() {
                 return Some(true);
@@ -2211,8 +1653,7 @@ fn wait_for_macos_codex_desktop_state(expected_running: bool, timeout: Duration)
     loop {
         match macos_codex_desktop_running() {
             Some(running) if running == expected_running => return true,
-            // If process inspection is unavailable, rely on the open/quit command status.
-            None => return true,
+            None => return false,
             _ => {}
         }
 
@@ -2224,76 +1665,38 @@ fn wait_for_macos_codex_desktop_state(expected_running: bool, timeout: Duration)
 }
 
 #[cfg(target_os = "macos")]
-fn terminate_macos_codex_desktop() {
-    for process_name in CODEX_DESKTOP_PROCESS_NAMES {
-        let _ = Command::new("pkill")
-            .args(["-TERM", "-x", process_name])
-            .status();
+fn close_macos_desktop(automatic: bool) -> Result<bool,String> {
+    if !macos_codex_desktop_running().ok_or("无法确认客户端状态，已停止切换。")? {
+        return Ok(false);
     }
+    if !automatic { return Err("请先完全退出 Codex 再切换账号。".into()); }
+    let status = Command::new("osascript").arg("-e")
+        .arg(format!(r#"tell application id "{CODEX_DESKTOP_BUNDLE_ID}" to quit"#))
+        .status().map_err(|e| e.to_string())?;
+    if !status.success() || !wait_for_macos_codex_desktop_state(false, Duration::from_secs(20)) {
+        return Err("客户端尚未退出，请保存工作并手动退出。".into());
+    }
+    Ok(true)
+}
+
+#[tauri::command]
+async fn close_desktop_for_switch(automatic: bool) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(target_os = "macos")]
+        { close_macos_desktop(automatic) }
+        #[cfg(target_os = "windows")]
+        { windows_desktop(if automatic { "close" } else { "check" }) }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        { Err::<bool,String>("不支持此平台".into()) }
+    }).await.map_err(|e| e.to_string())?
 }
 
 #[cfg(target_os = "macos")]
 fn restart_codex_desktop_client_for_platform() -> Result<(), String> {
     let app_path = running_macos_codex_app_path().or_else(installed_macos_codex_app_path);
-    let bridge = prepare_desktop_history_bridge()?;
-    let upstream = if bridge.is_some() {
-        app_path
-            .as_ref()
-            .and_then(|app| {
-                [
-                    "Contents/Resources/codex-cli/bin/codex",
-                    "Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
-                    "Contents/Resources/codex",
-                ]
-                .into_iter()
-                .map(|suffix| app.join(suffix))
-                .find(|path| path.is_file())
-            })
-            .ok_or("找不到官方客户端的原生运行时，已停止重启。")?
-    } else {
-        PathBuf::new()
-    };
-    let was_running = macos_codex_desktop_running().unwrap_or(true);
-
-    if was_running {
-        let quit_succeeded = Command::new("osascript")
-            .arg("-e")
-            .arg(format!(
-                r#"tell application id "{CODEX_DESKTOP_BUNDLE_ID}" to quit"#
-            ))
-            .status()
-            .is_ok_and(|status| status.success());
-
-        if !quit_succeeded {
-            terminate_macos_codex_desktop();
-        }
-
-        if !wait_for_macos_codex_desktop_state(false, Duration::from_secs(8)) {
-            terminate_macos_codex_desktop();
-            if !wait_for_macos_codex_desktop_state(false, Duration::from_secs(4)) {
-                return Err("Codex desktop client did not finish quitting on macOS.".to_string());
-            }
-        }
-    }
+    close_macos_desktop(true)?;
 
     let mut open_command = Command::new("open");
-    if let Some(bridge) = &bridge {
-        for (key, value) in [
-            ("CODEX_CLI_PATH", bridge.executable.as_os_str()),
-            ("STATUS_FLOATER_UPSTREAM_CODEX", upstream.as_os_str()),
-            ("STATUS_FLOATER_HISTORY_ROUTE", bridge.route.as_os_str()),
-            (
-                "STATUS_FLOATER_BRIDGE_ACK",
-                bridge.acknowledgement.as_os_str(),
-            ),
-            ("STATUS_FLOATER_BRIDGE_STATUS", bridge.status.as_os_str()),
-        ] {
-            open_command
-                .arg("--env")
-                .arg(format!("{key}={}", value.to_string_lossy()));
-        }
-        open_command.args(["--env", "CODEX_APP_SERVER_FORCE_CLI=1"]);
-    }
     open_command.arg("-n");
     let launch_target = if let Some(path) = &app_path {
         open_command.arg(path);
@@ -2322,67 +1725,28 @@ fn restart_codex_desktop_client_for_platform() -> Result<(), String> {
         ));
     }
 
-    verify_desktop_history_bridge(bridge.as_ref())
+    Ok(())
 }
 
 #[cfg(target_os = "windows")]
 fn restart_codex_desktop_client_for_platform() -> Result<(), String> {
-    const RESTART_SCRIPT: &str = r#"$app = Get-StartApps | Where-Object { $_.Name -in @('Codex', 'ChatGPT') } | Sort-Object { if ($_.Name -eq 'Codex') { 0 } else { 1 } } | Select-Object -First 1; if (-not $app) { Write-Error 'Unable to find Codex or ChatGPT in the Windows Start menu.'; exit 1 }; $processName = if ($app.Name -eq 'Codex') { 'Codex' } else { 'ChatGPT' }; Get-Process -Name $processName -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep -Milliseconds 1500; Start-Process explorer.exe "shell:AppsFolder\$($app.AppID)""#;
-
-    let bridge = prepare_desktop_history_bridge()?;
-    const BRIDGE_RESTART_SCRIPT: &str = r#"
-$ErrorActionPreference = 'Stop'
-$app = Get-StartApps | Where-Object { $_.Name -in @('Codex','ChatGPT') } | Sort-Object { if ($_.Name -eq 'Codex') { 0 } else { 1 } } | Select-Object -First 1
-if (-not $app) { throw 'Cannot locate the official desktop app.' }
-$processName = if ($app.Name -eq 'Codex') { 'Codex' } else { 'ChatGPT' }
-$exe = Get-Process -Name $processName -ErrorAction SilentlyContinue | Where-Object { $_.Path } | Select-Object -First 1 -ExpandProperty Path
-if (-not $exe) {
-  $parts = $app.AppID -split '!'
-  $package = Get-AppxPackage | Where-Object { $_.PackageFamilyName -eq $parts[0] } | Select-Object -First 1
-  if ($package) {
-    $manifest = Get-AppxPackageManifest $package
-    $application = $manifest.Package.Applications.Application | Where-Object { $_.Id -eq $parts[1] } | Select-Object -First 1
-    if ($application) { $exe = Join-Path $package.InstallLocation $application.Executable }
-  }
+    windows_desktop("restart").map(|_| ())
 }
-if (-not $exe -or -not (Test-Path -LiteralPath $exe)) { throw 'Cannot resolve the app executable for history compatibility; original app was not stopped.' }
-$resources = Join-Path (Split-Path $exe) 'resources'
-$upstream = Get-ChildItem -LiteralPath $resources -Filter codex.exe -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
-if (-not $upstream) { throw 'Cannot locate the original runtime; original app was not stopped.' }
-$env:STATUS_FLOATER_UPSTREAM_CODEX = $upstream
-$env:CODEX_APP_SERVER_FORCE_CLI = '1'
-Get-Process -Name $processName -ErrorAction SilentlyContinue | Stop-Process -Force
-Start-Sleep -Milliseconds 1500
-Start-Process -FilePath $exe -WorkingDirectory (Split-Path $exe)
-"#;
+
+#[cfg(target_os = "windows")]
+fn windows_desktop(mode: &str) -> Result<bool, String> {
     let mut command = Command::new("powershell.exe");
-    if let Some(bridge) = &bridge {
-        command
-            .env("CODEX_CLI_PATH", &bridge.executable)
-            .env("STATUS_FLOATER_HISTORY_ROUTE", &bridge.route)
-            .env("STATUS_FLOATER_BRIDGE_ACK", &bridge.acknowledgement)
-            .env("STATUS_FLOATER_BRIDGE_STATUS", &bridge.status);
+    let status = command.env("JUICE_MODE", mode)
+        .args(["-NoLogo","-NoProfile","-NonInteractive","-Command",include_str!("desktop.ps1")])
+        .status().map_err(|e| e.to_string())?;
+    match status.code() {
+        Some(0) => {},
+        Some(10) if mode == "close" => return Ok(true),
+        Some(42) => return Err("请等待任务完成并从托盘完全退出客户端，未强制关闭。".into()),
+        Some(43) => return Err("无法确认官方客户端路径，请检查 Windows 安装或手动退出。".into()),
+        _ => return Err("Windows 客户端操作失败，请检查客户端是否运行。".into()),
     }
-    let status = command
-        .args([
-            "-NoLogo",
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            if bridge.is_some() {
-                BRIDGE_RESTART_SCRIPT
-            } else {
-                RESTART_SCRIPT
-            },
-        ])
-        .status()
-        .map_err(|error| format!("Unable to restart Codex desktop client: {error}"))?;
-
-    if !status.success() {
-        return Err("Unable to restart the Codex desktop client on Windows.".to_string());
-    }
-
-    verify_desktop_history_bridge(bridge.as_ref())
+    Ok(false)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -2460,17 +1824,14 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             list_local_codex_accounts,
-            ensure_history_provider_definitions,
             mark_local_codex_account_invalid,
             clear_local_codex_account_invalid,
             delete_local_codex_account,
-            save_api_connection_profile,
-            test_api_connection_profile,
             ensure_file_auth_credentials_store,
             save_current_codex_account,
             switch_local_codex_account,
             restart_codex_desktop_client,
-            read_desktop_bridge_status,
+            close_desktop_for_switch,
             read_codex_reset_credits,
             notify_quota,
             mcp::mcp_config,
@@ -2481,6 +1842,7 @@ pub fn run() {
             log_app_error,
             export_thread_history,
             backup_thread_history,
+            verify_thread_content,
             set_thread_board_metadata
         ])
         .run(tauri::generate_context!())
@@ -2522,11 +1884,14 @@ mod tests {
         let result = backup_thread_history_at_home(&home, &entries).unwrap();
         assert_eq!(result.copied, 1);
         assert_eq!(result.skipped, vec!["missing-old"]);
+        assert_eq!(result.newly_unreadable, 0);
         let directory = home.join("status-floater/history-backups");
         assert!(directory.join("last-switch.json").exists());
         assert!(directory.join("last-skipped.json").exists());
         let first = fs::read(directory.join("present.initial.jsonl")).unwrap();
-        fs::write(source, "{\"message\":\"new\"}\n").unwrap();
+        let mut longer = first.clone();
+        longer.extend_from_slice(b"{\"message\":\"new\"}\n");
+        fs::write(&source, &longer).unwrap();
         backup_thread_history_at_home(&home, &entries).unwrap();
         assert_eq!(
             fs::read(directory.join("present.initial.jsonl")).unwrap(),
@@ -2536,6 +1901,20 @@ mod tests {
             fs::read(directory.join("present.latest.jsonl")).unwrap(),
             first
         );
+        fs::write(&source, &first).unwrap();
+        let shortened = backup_thread_history_at_home(&home, &entries).unwrap();
+        assert_eq!(shortened.retained, 1);
+        assert_eq!(shortened.protected, vec!["present"]);
+        let suffix = &shortened.variants["present"];
+        assert_eq!(fs::read(directory.join(format!("present.{suffix}.jsonl"))).unwrap(), first);
+        let repeated = backup_thread_history_at_home(&home, &entries).unwrap();
+        assert_eq!(shortened.variants, repeated.variants);
+        assert_eq!(fs::read(directory.join("present.latest.jsonl")).unwrap(), longer);
+        fs::remove_file(home.join("sessions/present.jsonl")).unwrap();
+        for expected in [1, 0] {
+            let result = backup_thread_history_at_home(&home, &entries).unwrap();
+            assert_eq!(result.newly_unreadable, expected);
+        }
         fs::remove_dir_all(home).unwrap();
     }
 
@@ -2593,11 +1972,10 @@ mod tests {
     #[cfg(target_os = "macos")]
     use super::macos_app_bundle_from_executable;
     use super::{
-        active_account_is_api, build_api_model_catalog, config_selects_api_connection,
-        configure_api_provider, configure_file_auth_credentials_store,
-        normalize_api_connection_params, parse_reset_credits, redact_api_provider_secrets,
+        active_account_is_api, config_selects_api_connection,
+        configure_file_auth_credentials_store, parse_reset_credits,
         remove_inactive_account, reset_credits_auth, set_account_invalid_state,
-        SaveApiConnectionParams, StoredCodexAccount, StoredCodexRegistry,
+        StoredCodexAccount, StoredCodexRegistry,
     };
     use std::path::Path;
     #[cfg(target_os = "macos")]
@@ -2636,36 +2014,11 @@ mod tests {
     }
 
     #[test]
-    fn configures_api_provider_with_isolated_bearer_token() {
-        let account = StoredCodexAccount {
-            account_key: "api-profile::test".to_string(),
-            alias: Some("DeepSeek API".to_string()),
-            connection_kind: Some("api".to_string()),
-            provider_id: Some("status_floater_api_test".to_string()),
-            base_url: Some("https://example.com/compatible-mode/v1".to_string()),
-            model: Some("deepseek-v4.1-flash".to_string()),
-            ..StoredCodexAccount::default()
-        };
-        let configured = configure_api_provider(
-            "model = \"gpt-5\"\n",
-            &account,
-            Path::new("/tmp/status-floater-api.json"),
-            "test-bearer-token",
-        )
-        .expect("provider config should update");
-
-        assert!(configured.contains("model = \"deepseek-v4.1-flash\""));
-        assert!(configured.contains("model_provider = \"status_floater_api_test\""));
-        assert!(configured.contains("wire_api = \"responses\""));
-        assert!(configured.contains("requires_openai_auth = false"));
-        assert!(configured.contains("experimental_bearer_token = \"test-bearer-token\""));
-        assert!(configured.contains("model_catalog_json"));
-
-        let redacted = redact_api_provider_secrets(&configured).expect("config should redact");
-        assert!(!redacted.contains("test-bearer-token"));
-        assert!(!redacted.contains("experimental_bearer_token"));
+    fn only_official_sessions_can_switch() {
+        assert!(super::require_chatgpt_auth(&serde_json::json!({"OPENAI_API_KEY":null,"tokens":{"access_token":"fixture"}})).is_ok());
+        assert!(super::require_chatgpt_auth(&serde_json::json!({"OPENAI_API_KEY":"fixture"})).is_err());
+        assert!(super::require_chatgpt_auth(&serde_json::json!({})).is_err());
     }
-
     #[test]
     fn restores_old_provider_definitions_without_changing_current_model_or_copying_keys() {
         let registry = StoredCodexRegistry {
@@ -2696,89 +2049,6 @@ mod tests {
             super::retain_saved_provider_definitions(&updated, &registry).unwrap(),
             updated
         );
-    }
-
-    #[test]
-    fn builds_a_codex_compatible_api_model_catalog() {
-        let account = StoredCodexAccount {
-            account_key: "api-profile::test".to_string(),
-            alias: Some("DeepSeek API".to_string()),
-            connection_kind: Some("api".to_string()),
-            provider_id: Some("status_floater_api_test".to_string()),
-            model: Some("deepseek-v4.1-flash".to_string()),
-            ..StoredCodexAccount::default()
-        };
-        let catalog = build_api_model_catalog(&account).expect("catalog should build");
-        let model = &catalog["models"][0];
-
-        assert_eq!(model["slug"], "deepseek-v4.1-flash");
-        assert_eq!(model["visibility"], "list");
-        assert_eq!(model["supports_parallel_tool_calls"], false);
-        assert!(model.get("base_instructions").is_some());
-        assert!(!catalog.to_string().contains("api_key"));
-    }
-
-    #[test]
-    fn normalizes_secure_api_connection_params() {
-        let (params, profile_id) = normalize_api_connection_params(SaveApiConnectionParams {
-            profile_id: None,
-            label: " DeepSeek ".to_string(),
-            api_key: "sk-test-value".to_string(),
-            base_url: "https://example.com/compatible-mode/v1/".to_string(),
-            model: "deepseek-v4.1-flash".to_string(),
-            workspace_name: Some(" Workspace ".to_string()),
-            workspace_id: Some(" workspace-1 ".to_string()),
-        })
-        .expect("params should normalize");
-
-        assert_eq!(params.label, "DeepSeek");
-        assert_eq!(params.base_url, "https://example.com/compatible-mode/v1");
-        assert_eq!(params.workspace_name.as_deref(), Some("Workspace"));
-        assert!(profile_id.starts_with("api-profile::"));
-    }
-
-    #[test]
-    fn api_connection_params_allow_reusing_the_saved_key() {
-        let (params, _) = normalize_api_connection_params(SaveApiConnectionParams {
-            profile_id: Some("api-profile::existing".to_string()),
-            label: "DeepSeek".to_string(),
-            api_key: "   ".to_string(),
-            base_url: "https://example.com/compatible-mode/v1".to_string(),
-            model: "deepseek-v4.1-flash-1017".to_string(),
-            workspace_name: None,
-            workspace_id: None,
-        })
-        .expect("blank api key should be accepted so the saved one can be reused");
-
-        assert!(params.api_key.is_empty());
-        assert_eq!(params.model, "deepseek-v4.1-flash-1017");
-
-        let too_short = normalize_api_connection_params(SaveApiConnectionParams {
-            profile_id: Some("api-profile::existing".to_string()),
-            label: "DeepSeek".to_string(),
-            api_key: "short".to_string(),
-            base_url: "https://example.com/compatible-mode/v1".to_string(),
-            model: "deepseek-v4.1-flash".to_string(),
-            workspace_name: None,
-            workspace_id: None,
-        });
-
-        assert!(too_short.is_err());
-    }
-
-    #[test]
-    fn rejects_insecure_api_base_url() {
-        let result = normalize_api_connection_params(SaveApiConnectionParams {
-            profile_id: None,
-            label: "DeepSeek".to_string(),
-            api_key: "sk-test-value".to_string(),
-            base_url: "http://example.com/v1".to_string(),
-            model: "deepseek-v4.1-flash".to_string(),
-            workspace_name: None,
-            workspace_id: None,
-        });
-
-        assert!(result.is_err());
     }
 
     #[test]

@@ -20,7 +20,7 @@ import { useAccountQuotas } from "./lib/use-account-quotas";
 import { rankAccounts } from "./lib/quota-batch";
 import { checkQuota, countdown, type Sample } from "./lib/quota-alerts";
 import { getErrorMessage } from "./lib/error-message";
-import { listThreadHistory, compareThreadHistory, describeHistoryChanges, type HistoryClient, type HistoryEntry } from "./lib/thread-history";
+import { actionableNotice, listThreadHistory, compareThreadHistory, describeHistoryChanges, type HistoryClient, type HistoryEntry } from "./lib/thread-history";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { check, type Update } from "@tauri-apps/plugin-updater";
@@ -46,17 +46,11 @@ import {
   clearLocalCodexAccountInvalid,
   deleteLocalCodexAccount,
   ensureFileAuthCredentialsStore,
-  ensureHistoryProviderDefinitions,
   listLocalCodexAccounts,
   markLocalCodexAccountInvalid,
-  readDesktopBridgeStatus,
   restartCodexDesktopClient,
-  saveApiConnectionProfile,
   saveCurrentCodexAccount,
   switchLocalCodexAccount,
-  testApiConnectionProfile,
-  type SaveApiConnectionParams,
-  type DesktopBridgeStatus,
   type StoredCodexRegistry,
 } from "./lib/local-codex-accounts";
 import {
@@ -123,7 +117,6 @@ type AccountLoginFlow = {
   userCode?: string;
   verificationUrl?: string;
 };
-type ApiConnectionDraft = SaveApiConnectionParams;
 type DashboardClient = HistoryClient & {
   cancelAccountLogin: (loginId: string) => Promise<unknown>;
   connect: (target: string) => Promise<unknown>;
@@ -144,49 +137,17 @@ const HISTORY_NOTICE_STORAGE_KEY = "codex-status-floater.historyNotice";
 const MAX_LOG_LINES = 6;
 const RESET_CREDITS_REFRESH_MS = 5 * 60_000;
 const RESET_CREDITS_RETRY_MS = 60_000;
-const BRIDGE_STATUS_REFRESH_MS = 3_000;
 const RESTART_CODEX_CLIENT_AFTER_SWITCH_KEY =
   "codex-status-floater.restartCodexClientAfterSwitch";
 const APP_THEME_STORAGE_KEY = "codex-status-floater.theme";
 const LAST_RUN_APP_VERSION_KEY = "codex-status-floater.lastRunAppVersion";
 const PENDING_APP_UPDATE_KEY = "codex-status-floater.pendingAppUpdate";
-const CURRENT_RELEASE_VERSION = "0.1.32";
+const CURRENT_RELEASE_VERSION = "0.1.34";
 const CURRENT_RELEASE_NOTES = [
-  "启动时及每 6 小时检查小工具更新。",
-  "发现新版时，点击版本号旁的绿色箭头更新。",
+  "仅支持官方 ChatGPT 账号，保留已有第三方凭据。",
+  "切换前等待客户端正常退出，切换后核对聊天记录。",
 ].join("\n");
 
-function normalizeBridgeStatusMessage(status: DesktopBridgeStatus) {
-  if (/high demand|429|too many requests/i.test(status.message)) {
-    return "GPT 服务端当前负载较高，Codex 正在等待后重试。";
-  }
-  if (/expected an id that begins with ['\"]fc_/i.test(status.message)) {
-    return "这条聊天的工具调用格式与当前模型不兼容。浮窗不会改写聊天记录，请切回原连接或新建聊天。";
-  }
-  if (/array too long/i.test(status.message)) {
-    return "这条聊天的推理数据与当前模型不兼容。浮窗不会改写聊天记录，请切回原连接或新建聊天。";
-  }
-  return status.message;
-}
-
-function bridgeStatusIsVisible(status: DesktopBridgeStatus, now = Date.now()) {
-  const age = now - status.updatedAtMs;
-  const ttl = status.state === "completed"
-    ? 60_000
-    : status.state === "failed"
-      ? 15 * 60_000
-      : 30 * 60_000;
-  return age >= 0 && age <= ttl;
-}
-const EMPTY_API_CONNECTION_DRAFT: ApiConnectionDraft = {
-  profileId: null,
-  label: "DeepSeek API",
-  apiKey: "",
-  baseUrl: "",
-  model: "deepseek-v4.1-flash",
-  workspaceName: null,
-  workspaceId: null,
-};
 const APP_THEMES: Array<{
   id: AppTheme;
   label: string;
@@ -717,7 +678,7 @@ function AccountQuota({ windows, error }: {
   windows?: (RateLimitWindow | null | undefined)[];
   error?: string | null;
 }) {
-  if (error) return <p className="quota-unavailable">{error}</p>;
+  if (error) return <p className="quota-unavailable">额度暂时无法获取，可稍后刷新</p>;
   if (!windows) return <p>正在读取额度…</p>;
   if (!windows.some(Boolean)) return <p>暂无额度数据</p>;
   return <div className="account-quota">
@@ -915,7 +876,7 @@ function describeAccount(account: Account | null) {
     case "chatgpt":
       return `${account.email} · ${formatPlanType(account.planType)}`;
     case "apiKey":
-      return "API Key 模式";
+      return "请切回 ChatGPT 账号";
     case "amazonBedrock":
       return "Amazon Bedrock";
     default:
@@ -1031,7 +992,7 @@ function formatLocalAccountError(error: unknown, fallback: string) {
   }
 
   if (message.includes("Current ~/.codex/auth.json")) {
-    return "当前 ~/.codex/auth.json 里没有可保存的 ChatGPT 登录状态或 API Key。";
+    return "未找到可保存的 ChatGPT 登录状态。";
   }
 
   if (message.includes("Saved auth snapshot is missing")) {
@@ -1112,78 +1073,10 @@ function getAuthAccountEmail(account: StoredCodexRegistry["accounts"][number]) {
   return title.toLocaleLowerCase() === email.toLocaleLowerCase() ? null : email;
 }
 
-function parseCsvRecords(content: string) {
-  const records: string[][] = [];
-  let record: string[] = [];
-  let field = "";
-  let quoted = false;
-
-  for (let index = 0; index < content.length; index += 1) {
-    const character = content[index];
-    if (quoted) {
-      if (character === '"' && content[index + 1] === '"') {
-        field += '"';
-        index += 1;
-      } else if (character === '"') {
-        quoted = false;
-      } else {
-        field += character;
-      }
-      continue;
-    }
-
-    if (character === '"') {
-      quoted = true;
-    } else if (character === ",") {
-      record.push(field);
-      field = "";
-    } else if (character === "\n") {
-      record.push(field.replace(/\r$/, ""));
-      if (record.some((value) => value.trim())) {
-        records.push(record);
-      }
-      record = [];
-      field = "";
-    } else {
-      field += character;
-    }
-  }
-
-  record.push(field.replace(/\r$/, ""));
-  if (record.some((value) => value.trim())) {
-    records.push(record);
-  }
-  return records;
-}
-
-function apiConnectionDraftFromCsv(content: string): ApiConnectionDraft {
-  const values = new Map(
-    parseCsvRecords(content).map((record) => [
-      record[0]?.replace(/^\uFEFF/, "").trim(),
-      record.slice(1).join(",").trim(),
-    ]),
-  );
-  const apiKey = values.get("apiKey") ?? "";
-  const baseUrl = values.get("openAiCompatible") ?? values.get("apiHost") ?? "";
-  if (!apiKey || !baseUrl) {
-    throw new Error("CSV 中缺少 apiKey 或 openAiCompatible 字段。");
-  }
-  const workspaceName = values.get("workspaceName") || null;
-
-  return {
-    ...EMPTY_API_CONNECTION_DRAFT,
-    label: workspaceName ? `${workspaceName} · DeepSeek` : "DeepSeek API",
-    apiKey,
-    baseUrl,
-    workspaceName,
-    workspaceId: values.get("workspaceId") || null,
-  };
-}
-
 function isApiConnectionAccount(
   account: StoredCodexRegistry["accounts"][number] | null | undefined,
 ) {
-  return account?.connection_kind === "api";
+  return account?.connection_kind === "api" || /^api-(key|profile)::/.test(account?.account_key ?? "");
 }
 
 function normalizeBoardText(value: string | null | undefined) {
@@ -1302,7 +1195,7 @@ function App() {
   const [page, setPage] = useState<Page>(isTauri ? "accounts" : "board");
   const [managingAccounts, setManagingAccounts] = useState(false);
   function navigate(next: Page) {
-    if (page !== next && !isApiConnectionFormOpen) {
+    if (page !== next) {
       setManagingAccounts(false);
       setConfirmingDeleteAccountKey(null);
     }
@@ -1381,10 +1274,8 @@ function App() {
   const [isStartingAccountLogin, setIsStartingAccountLogin] = useState(false);
   const [isSavingAccount, setIsSavingAccount] = useState(false);
   const [isHistoryBusy, setIsHistoryBusy] = useState(false);
-  const [desktopBridgeStatus, setDesktopBridgeStatus] =
-    useState<DesktopBridgeStatus | null>(null);
   const [historyNotice, setHistoryNotice] = useState<string | null>(() => {
-    try { return window.localStorage.getItem(HISTORY_NOTICE_STORAGE_KEY); }
+    try { return actionableNotice(window.localStorage.getItem(HISTORY_NOTICE_STORAGE_KEY)); }
     catch { return null; }
   });
   const [historyRecoveryOpen, setHistoryRecoveryOpen] = useState(false);
@@ -1394,14 +1285,6 @@ function App() {
       else window.localStorage.removeItem(HISTORY_NOTICE_STORAGE_KEY);
     } catch { /* Keep the in-memory notice when storage is unavailable. */ }
   }, [historyNotice]);
-  const [isApiConnectionFormOpen, setIsApiConnectionFormOpen] = useState(false);
-  const [apiConnectionDraft, setApiConnectionDraft] =
-    useState<ApiConnectionDraft>(EMPTY_API_CONNECTION_DRAFT);
-  const [isSavingApiConnection, setIsSavingApiConnection] = useState(false);
-  const [testingApiConnectionKey, setTestingApiConnectionKey] = useState<
-    string | null
-  >(null);
-  const [apiConnectionMessage, setApiConnectionMessage] = useState<string | null>(null);
   const [isRestartingCodexClient, setIsRestartingCodexClient] = useState(false);
   const [accountLoginFlow, setAccountLoginFlow] = useState<AccountLoginFlow | null>(
     null,
@@ -1643,15 +1526,17 @@ function App() {
       return false;
     }
 
+    if (threads.some(thread => thread.status.type === "active")) {
+      setAuthError("检测到进行中的任务，已暂停重启。请等待任务完成后手动重启客户端。");
+      return false;
+    }
     setIsRestartingCodexClient(true);
     setAuthError(null);
     setCodexClientRestartMessage(null);
 
     try {
       await restartCodexDesktopClient();
-      setCodexClientRestartMessage(authRegistry?.accounts.some(isApiConnectionAccount)
-        ? "客户端已重启，历史兼容连接已启动；重新打开的旧聊天将使用当前连接和配置模型。"
-        : "Codex 客户端已重新启动。");
+      setCodexClientRestartMessage("Codex 已重启");
       setLastEvent("codex-client/restarted");
       return true;
     } catch (error) {
@@ -1721,9 +1606,8 @@ function App() {
         if (restartCodexClientAfterSwitch) {
           const restarted = await handleRestartCodexClient();
           if (restarted) {
-            setCodexClientRestartMessage(
-              "新账号已保存，已重启官方客户端。新版 ChatGPT 客户端如使用独立会话，可能仍需在客户端内确认账号。",
-            );
+            setAccountLoginMessage(null);
+            setCodexClientRestartMessage("账号已保存，Codex 已重启");
           }
         } else {
           setCodexClientRestartMessage(
@@ -1853,7 +1737,6 @@ function App() {
 
       try {
         setIsLaunching(isTauri && Boolean(options?.launchIfNeeded));
-        if (isTauri) await ensureHistoryProviderDefinitions();
         await attemptConnection();
 
         setConnectionState("connected");
@@ -2376,88 +2259,6 @@ function App() {
     }
   });
 
-  const handleApiCsvSelected = useEffectEvent(async (file: File) => {
-    setAuthError(null);
-    setApiConnectionMessage(null);
-    try {
-      const content = await file.text();
-      setApiConnectionDraft(apiConnectionDraftFromCsv(content));
-      setApiConnectionMessage("CSV 已读取，请确认模型后保存连接。API Key 不会显示在账号列表中。");
-    } catch (error) {
-      setAuthError(getErrorMessage(error, "读取 API CSV 失败。"));
-    }
-  });
-
-  const handleTestApiConnection = useEffectEvent(async (accountKey: string) => {
-    if (testingApiConnectionKey) {
-      return;
-    }
-    setTestingApiConnectionKey(accountKey);
-    setAuthError(null);
-    setApiConnectionMessage("正在读取模型列表，不会发起模型推理...");
-    try {
-      const result = await testApiConnectionProfile(accountKey);
-      setApiConnectionMessage(
-        result.modelFound
-          ? `连接正常，已读取 ${result.modelCount} 个模型，目标模型可用。`
-          : `连接正常，已读取 ${result.modelCount} 个模型，但没有找到目标模型，请检查模型 ID。`,
-      );
-    } catch (error) {
-      setAuthError(getErrorMessage(error, "API 连接测试失败。"));
-      setApiConnectionMessage(null);
-    } finally {
-      setTestingApiConnectionKey(null);
-    }
-  });
-
-  const handleSaveApiConnection = useEffectEvent(async () => {
-    if (isSavingApiConnection || switchingAccountKey) {
-      return;
-    }
-    setIsSavingApiConnection(true);
-    setAuthError(null);
-    setApiConnectionMessage(
-      apiConnectionDraft.apiKey.trim()
-        ? "正在将 API Key 保存到系统凭据库..."
-        : "正在沿用已保存的 Key 校验目标模型...",
-    );
-    try {
-      const registry = await saveApiConnectionProfile(apiConnectionDraft);
-      setAuthRegistry(registry);
-      const normalizedBaseUrl = apiConnectionDraft.baseUrl.replace(/\/+$/, "");
-      const savedAccount = registry.accounts.find(
-        (account) =>
-          account.account_key === apiConnectionDraft.profileId ||
-          (isApiConnectionAccount(account) &&
-            account.base_url === normalizedBaseUrl &&
-            (account.workspace_id ?? null) ===
-              (apiConnectionDraft.workspaceId?.trim() || null)),
-      );
-      if (!savedAccount) {
-        throw new Error("连接已保存，但无法在本地账号列表中定位。请点击刷新账号。");
-      }
-      const shouldReloadActiveConnection =
-        registry.active_account_key === savedAccount.account_key;
-      setApiConnectionDraft({
-        ...EMPTY_API_CONNECTION_DRAFT,
-        label: savedAccount.alias ?? "DeepSeek API",
-      });
-      setIsApiConnectionFormOpen(false);
-      setLastEvent("api-connection/saved");
-      if (shouldReloadActiveConnection) {
-        setApiConnectionMessage("连接测试通过，正在重新加载当前 API 连接...");
-        await handleSwitchAccount(savedAccount.account_key);
-      } else {
-        setApiConnectionMessage("连接测试通过，连接已保存。");
-      }
-    } catch (error) {
-      setAuthError(getErrorMessage(error, "保存 API 连接失败。"));
-      setApiConnectionMessage(null);
-    } finally {
-      setIsSavingApiConnection(false);
-    }
-  });
-
   const handleSwitchAccount = useEffectEvent(async (accountKey: string, viaMcp = false) => {
     if (!isTauri || switchingAccountKey || isRestartingCodexClient || isHistoryBusy) {
       return;
@@ -2470,14 +2271,15 @@ function App() {
     const previousAccount = authRegistry?.accounts.find(
       (account) => account.account_key === previousAccountKey,
     );
-    const targetIsApi = isApiConnectionAccount(targetAccount);
+    if (isApiConnectionAccount(targetAccount)) return;
     let previousHistory: HistoryEntry[] = [];
     let accountWasReplaced = false;
-    let apiThreadId: string | null = null;
+    let closed = false;
+    let disconnected = false;
+    const checkClosed = () => invoke<boolean>("close_desktop_for_switch", { automatic: false });
     window.scrollTo(0, 0);
     setSwitchingAccountKey(accountKey);
     setHistoryRecoveryOpen(false);
-    setApiConnectionMessage(null);
     setAuthError(null);
     setCodexClientRestartMessage(null);
     setAccountLoginMessage("正在切换并验证账号...");
@@ -2491,28 +2293,51 @@ function App() {
     try {
       const currentClient = clientRef.current;
       if (!currentClient?.isConnected()) throw new Error("请先重新连接，完成聊天备份后再切换。");
-      setAccountLoginMessage("正在读取全部服务商历史并备份聊天文件...");
-      let backup: { directory: string; copied: number; skipped: string[] };
-      try {
-        previousHistory = await listThreadHistory(currentClient);
-        backup = await invoke<typeof backup>("backup_thread_history", {
+      if (!targetAccount || !previousAccountKey || previousAccountKey === accountKey) {
+        throw new Error("无法确认当前和目标账号，请刷新账号列表。");
+      }
+      if (viaMcp) await new Promise(resolve => window.setTimeout(resolve, 3000));
+      previousHistory = await listThreadHistory(currentClient);
+      if (previousHistory.some(({thread}) => thread.status.type === "active")) {
+        throw new Error("检测到进行中的任务，请等任务结束后再切换。");
+      }
+      setAccountLoginMessage("正在等待客户端安全退出…");
+      let backup: { directory: string; newly_unreadable: number; protected: string[]; retained: number; variants: Record<string,string> };
+      const snapshot = async () => {
+        return invoke<typeof backup>("backup_thread_history", {
           entries: previousHistory.map(({ thread, archived }) => ({ id: thread.id, path: thread.path, provider: thread.modelProvider, archived })),
         });
-      } catch (error) {
-        const message = `切换前的聊天保护未完成，已停止切换：${getErrorMessage(error, "历史查询或备份失败。")}`;
-        setHistoryNotice(message);
-        throw new HistoryVerificationError(message);
+      };
+      const checkBodies = (entries: HistoryEntry[]) => {
+        const paths = new Map(entries.map(({thread}) => [thread.id, thread.path]));
+        return invoke<number>("verify_thread_content", {
+          entries: backup.protected.map(id => ({ id, path: paths.get(id) ?? null, provider: "", archived: false })),
+          variants: backup.variants,
+        });
+      };
+      backup = await snapshot();
+      closed = await invoke<boolean>("close_desktop_for_switch", { automatic: restartCodexClientAfterSwitch });
+      if (closed) {
+        const finalHistory = await listThreadHistory(currentClient);
+        const changes = compareThreadHistory(previousHistory, finalHistory);
+        if (changes.missing.length || changes.newlyArchived.length || await checkBodies(finalHistory)) {
+          throw new HistoryVerificationError("退出时聊天列表发生变化，已停止切换并保留备份。");
+        }
+        previousHistory = finalHistory;
+        const finalBackup = await snapshot();
+        if (finalBackup.newly_unreadable || finalBackup.retained > backup.retained) {
+          throw new HistoryVerificationError("退出时聊天内容异常，已停止切换并保留备份。");
+        }
+        backup = finalBackup;
       }
-      if (backup.skipped.length) {
-        setHistoryNotice(`${backup.skipped.length} 条旧记录没有可读取的聊天文件，已跳过并保存索引，其余 ${backup.copied} 条已备份。可继续切换。备份：${backup.directory}`);
+      if (backup.retained || backup.newly_unreadable) {
+        setHistoryNotice("部分聊天与上次备份不同或无法读取，已保留旧备份，请检查历史记录。");
       }
-      await ensureFileAuthCredentialsStore();
       await disconnectClient("Reconnecting");
-      const recent = previousHistory.find(({ archived, thread }) =>
-        !archived && thread.modelProvider === "openai" &&
-        ["vscode", "appServer", "cli"].includes(String(thread.source)) &&
-        thread.updatedAt * 1000 >= Date.now() - 30 * 60_000);
-      const result = await switchLocalCodexAccount(accountKey, recent?.thread.path ?? null);
+      disconnected = true;
+      await checkClosed();
+      await ensureFileAuthCredentialsStore();
+      const result = await switchLocalCodexAccount(accountKey);
       accountWasReplaced = true;
       setAuthRegistry(result.registry);
       setLastEvent("account/switched");
@@ -2525,46 +2350,15 @@ function App() {
 
       // Do not rotate a saved refresh token just to verify a local account switch.
       const accountResult = await client.getAccount();
-      if (!targetIsApi && !accountResult.account) {
+      if (!accountResult.account) {
         throw new Error("Codex 未能读取目标账号登录状态，请重新登录并添加该账号。");
       }
       if (
-        !targetIsApi &&
         accountResult.account?.type !== "chatgpt"
       ) {
         throw new Error("切换后的认证类型与目标连接不一致，已停止继续切换。");
       }
 
-      if (targetIsApi) {
-        const providerId = targetAccount?.provider_id?.trim();
-        const model = targetAccount?.model?.trim();
-        if (!providerId || !model) {
-          throw new Error("API 连接缺少模型或 provider 配置，已停止继续切换。");
-        }
-
-        const configResult = await client.readConfig({
-          cwd: null,
-          includeLayers: false,
-        });
-        if (
-          configResult.config.model_provider !== providerId ||
-          configResult.config.model !== model
-        ) {
-          throw new Error("Codex 未加载目标 API provider，已停止继续切换。");
-        }
-
-        const apiThread = await client.startThread({
-          cwd: threads[0]?.cwd ?? null,
-          model,
-          modelProvider: providerId,
-          sessionStartSource: "clear",
-          threadSource: "user",
-        });
-        if (apiThread.modelProvider !== providerId) {
-          throw new Error("新任务仍绑定了错误的 provider，已停止继续切换。");
-        }
-        apiThreadId = apiThread.thread.id;
-      }
 
       let verifiedRegistry = await saveCurrentCodexAccount();
       if (verifiedRegistry.active_account_key !== accountKey) {
@@ -2575,47 +2369,23 @@ function App() {
       setAuthRegistry(verifiedRegistry);
       setAccount(accountResult.account);
       setLastEvent("account/switch-verified");
-      setAccountLoginMessage(
-        targetIsApi ? "API 连接已切换，provider 验证成功。" : "Plus 账号已切换，认证验证成功。",
-      );
-      await refreshSnapshot({ apiConnection: targetIsApi });
+      setAccountLoginMessage(null);
+      await refreshSnapshot({ apiConnection: false });
 
-      // 切换会把另一服务商的聊天归档，这里把它们还原回切换前的归档状态。
-      const restoreNewlyArchivedHistory = async (entries: HistoryEntry[]) => {
-        const activeClient = clientRef.current;
-        if (!activeClient?.isConnected()) return 0;
-        let restored = 0;
-        for (const entry of entries) {
-          try {
-            await activeClient.request("thread/unarchive", { threadId: entry.thread.id });
-            restored += 1;
-          } catch {
-            // 单条失败不阻断其余记录，最终以复核结果呈现。
-          }
-        }
-        return restored;
-      };
-
-      // A visibility change is not an authentication failure: report it without marking the account invalid.
+      // Never change archive state as a side effect of switching credentials.
       const verifyHistory = async (phase: string, stopOnMissing = false) => {
         try {
-          let after = await listThreadHistory(client);
-          let changes = compareThreadHistory(previousHistory, after);
-          let restoreNote = "";
-          if (changes.newlyArchived.length) {
-            const restored = await restoreNewlyArchivedHistory(changes.newlyArchived);
-            if (restored > 0) {
-              after = await listThreadHistory(client);
-              changes = compareThreadHistory(previousHistory, after);
-              restoreNote = `已自动取消归档 ${restored} 条聊天。`;
-            }
-          }
-          if (changes.missing.length || changes.newlyArchived.length || changes.providerChanged.length) {
+          const after = await listThreadHistory(client);
+          const changes = compareThreadHistory(previousHistory, after);
+          const changed = await checkBodies(after);
+          if (changed > 0) {
+            const warning = `${phase}：${changed} 条聊天正文有变化或无法核验，已保留切换前备份。请先检查记录。备份：${backup.directory}`;
+            setHistoryNotice(warning);
+            if (stopOnMissing) throw new HistoryVerificationError(warning);
+          } else if (changes.missing.length || changes.newlyArchived.length || changes.providerChanged.length) {
             setHistoryNotice(
-              `${phase}：${describeHistoryChanges(previousHistory, after)}${restoreNote} 备份：${backup.directory}`,
+              `${phase}：${describeHistoryChanges(previousHistory, after)} 备份：${backup.directory}`,
             );
-          } else if (restoreNote) {
-            setHistoryNotice(`${phase}：${restoreNote}备份：${backup.directory}`);
           }
           if (stopOnMissing && (changes.missing.length || changes.providerChanged.length)) {
             throw new HistoryVerificationError(`历史检查未通过，已停止继续切换：${describeHistoryChanges(previousHistory, after)} 备份：${backup.directory}`);
@@ -2626,52 +2396,22 @@ function App() {
         }
       };
       await verifyHistory("切换后", true);
-      if (previousAccountKey) {
-        try { localStorage.setItem("previousAccountKey", previousAccountKey); } catch { /* optional history */ }
-      }
-
       if (restartCodexClientAfterSwitch) {
-        if (viaMcp) await new Promise(resolve => window.setTimeout(resolve, 3000));
-        const restarted = await handleRestartCodexClient();
-        if (restarted) {
-          await new Promise((resolve) => window.setTimeout(resolve, 2000));
-          await verifyHistory("客户端重启后");
-          setCodexClientRestartMessage(
-            targetIsApi
-              ? "已重启并启动历史兼容连接，旧聊天将使用当前 API 连接和配置模型。"
-              : "已重启官方客户端，重新打开的旧聊天将使用当前 GPT 连接和配置模型；宿主独立登录可能仍需确认。",
-          );
-        }
+        await restartCodexDesktopClient();
+        await verifyHistory("客户端重启后");
+        setCodexClientRestartMessage("已切换账号并重启 Codex");
       } else {
-        setCodexClientRestartMessage(
-          targetIsApi
-            ? "API 连接已切换；请点击“立即重启 Codex 客户端”，再继续旧聊天。"
-            : "浮窗账号已切换；请点击“立即重启 Codex 客户端”，再继续旧聊天。",
-        );
+        setCodexClientRestartMessage("已切换，请到「更多」重启 Codex。");
       }
+      try { localStorage.setItem("previousAccountKey", previousAccountKey); } catch { /* optional */ }
 
-      if (apiThreadId) {
-        try {
-          await openUrl(`codex://threads/${encodeURIComponent(apiThreadId)}`);
-          setCodexClientRestartMessage(
-            "已打开 API 新任务。旧聊天会在客户端重启并重新打开后使用当前连接，不改写历史正文。",
-          );
-        } catch (openError) {
-          appendServerLog(
-            `Unable to open API thread: ${getErrorMessage(openError, "unknown error")}`,
-          );
-          setCodexClientRestartMessage(
-            "API 新任务已创建，但未能自动打开；可在官方客户端的任务列表中打开最新任务。",
-          );
-        }
-      }
     } catch (error) {
       const switchError = formatLocalAccountError(error, "切换账号失败。");
       let rollbackError: string | null = null;
       let rollbackSucceeded = false;
       const shouldMarkInvalid =
-        !(error instanceof HistoryVerificationError) && (accountWasReplaced ||
-        /auth snapshot is missing|认证快照不存在/i.test(switchError));
+        !(error instanceof HistoryVerificationError) &&
+        /认证快照不存在|未能读取目标账号登录状态|刷新凭据已|其他 Codex 会话中退出|认证已失效|invalid_api_key/i.test(switchError);
 
       if (
         accountWasReplaced &&
@@ -2682,6 +2422,7 @@ function App() {
 
         try {
           await disconnectClient("Reconnecting");
+          await checkClosed();
           const rollbackResult = await switchLocalCodexAccount(previousAccountKey);
           setAuthRegistry(rollbackResult.registry);
           resetCreditsGenerationRef.current += 1;
@@ -2709,7 +2450,7 @@ function App() {
           setAuthRegistry(restoredRegistry);
           setAccount(rollbackAccount.account);
           setLastEvent("account/switch-rolled-back");
-          setAccountLoginMessage("切换检查未通过，已自动恢复原连接。");
+          setAccountLoginMessage(null);
           await refreshSnapshot({
             apiConnection: isApiConnectionAccount(previousAccount),
           });
@@ -2736,14 +2477,21 @@ function App() {
         }
       }
 
-      if (!rollbackSucceeded) {
-        setConnectionState("error");
-        setAccountLoginMessage(null);
+      if (error instanceof HistoryVerificationError) setHistoryNotice(error.message);
+      if (disconnected && !accountWasReplaced) {
+        try { await connectToServer({ launchIfNeeded: true }); }
+        catch { setConnectionState("error"); }
       }
+      if (closed && (!accountWasReplaced || rollbackSucceeded)) {
+        try { await restartCodexDesktopClient(); }
+        catch { rollbackError = "请手动打开客户端并确认账号。"; }
+      }
+      if (accountWasReplaced && !rollbackSucceeded) setConnectionState("error");
+      setAccountLoginMessage(null);
 
       setAuthError(
         rollbackError
-          ? `${switchError} 自动恢复原账号也失败：${rollbackError}`
+          ? `${switchError} 恢复状态：${rollbackError} 请确认当前账号后再继续。`
           : rollbackSucceeded
             ? `${switchError} 已自动恢复原账号。`
             : switchError,
@@ -2836,37 +2584,6 @@ function App() {
     };
   }, [isTauri]);
 
-  useEffect(() => {
-    if (!isTauri) {
-      return undefined;
-    }
-
-    let disposed = false;
-    const refreshBridgeStatus = async () => {
-      try {
-        const status = await readDesktopBridgeStatus();
-        if (!disposed) {
-          setDesktopBridgeStatus(
-            status && bridgeStatusIsVisible(status) ? status : null,
-          );
-        }
-      } catch {
-        if (!disposed) {
-          setDesktopBridgeStatus(null);
-        }
-      }
-    };
-
-    void refreshBridgeStatus();
-    const interval = window.setInterval(
-      () => void refreshBridgeStatus(),
-      BRIDGE_STATUS_REFRESH_MS,
-    );
-    return () => {
-      disposed = true;
-      window.clearInterval(interval);
-    };
-  }, [isTauri]);
 
   useEffect(() => {
     if (!isTauri) {
@@ -3047,28 +2764,17 @@ function App() {
           : "未连接";
   const isConnected = connectionState === "connected";
   const isBusy = connectionState === "connecting" || isLaunching;
-  const displayedError = formatConnectionError(lastError);
-  const displayedRateLimitError = formatRateLimitError(rateLimitError);
+  const displayedError = privacy && lastError ? "连接异常，请重试。" : formatConnectionError(lastError);
+  const displayedRateLimitError = privacy && rateLimitError ? "额度暂时无法获取" : formatRateLimitError(rateLimitError);
   const resetCreditExpiration = formatResetCreditExpiration(
     resetCredits?.expiresAt ?? [],
   );
-  const authAccounts = authRegistry?.accounts ?? [];
+  const authAccounts = (authRegistry?.accounts ?? []).filter(a => !isApiConnectionAccount(a));
   const activeAuthKey = authRegistry?.active_account_key ?? null;
   const activeAuthAccount = authAccounts.find(
     (account) => account.account_key === activeAuthKey,
   );
-  const activeConnectionIsApi = isApiConnectionAccount(activeAuthAccount);
-  const globalPrimaryUsage = activeConnectionIsApi
-    ? {
-        windows: [],
-        compactLabel: "API",
-        label: "API 独立计费",
-        poolLabel: activeAuthAccount?.model ?? null,
-        resetsAt: null,
-        tone: "safe" as const,
-        usedPercent: null,
-      }
-    : getGlobalPrimaryUsage(rateLimits);
+  const globalPrimaryUsage = getGlobalPrimaryUsage(rateLimits);
   const threadGroups = (() => {
     if (groupBy === "none") {
       return [{ key: "all", label: "全部任务", threads: visibleThreads }];
@@ -3107,15 +2813,36 @@ function App() {
   })();
   const navigationLocked = isHistoryBusy || Boolean(switchingAccountKey) ||
     isStartingAccountLogin || Boolean(accountLoginFlow) || isRestartingCodexClient ||
-    isSavingAccount || isSavingApiConnection || Boolean(deletingAccountKey);
+    isSavingAccount || Boolean(deletingAccountKey);
   const liveQuotaMatches = isConnected && account?.type === "chatgpt" &&
     Boolean(activeAuthAccount?.email) &&
     activeAuthAccount?.email?.toLowerCase() === account.email.toLowerCase() &&
     !rateLimitError && globalPrimaryUsage.windows.some(Boolean);
   const quotaPaused = Boolean(switchingAccountKey || accountLoginFlow || isStartingAccountLogin);
   const quotas = useAccountQuotas(authRegistry, quotaPaused,
-    !liveQuotaMatches && !isBusy && !activeConnectionIsApi);
+    !liveQuotaMatches && !isBusy);
   const { ordered, recommended } = rankAccounts(authAccounts, activeAuthKey, quotas.results);
+  const [lastLive, setLastLive] = useState<{ key: string; windows: typeof globalPrimaryUsage.windows } | null>(null);
+  useEffect(() => {
+    if (!quotaPaused && liveQuotaMatches && activeAuthKey) {
+      setLastLive({ key: activeAuthKey, windows: getGlobalPrimaryUsage(rateLimits).windows });
+    }
+  }, [quotaPaused, liveQuotaMatches, activeAuthKey, rateLimits]);
+  useEffect(() => {
+    if (navigationLocked || authError) return;
+    const timer = window.setTimeout(() => {
+      setAccountLoginMessage(null);
+      if (codexClientRestartMessage && ["Codex 已重启", "账号已保存，Codex 已重启", "已切换账号并重启 Codex"].includes(codexClientRestartMessage)) {
+        setCodexClientRestartMessage(null);
+      }
+    }, 3000);
+    return () => window.clearTimeout(timer);
+  }, [accountLoginMessage, codexClientRestartMessage, navigationLocked, authError]);
+  useEffect(() => {
+    if (!testStatus.startsWith("已提交")) return;
+    const timer = window.setTimeout(() => setTestStatus(""), 3000);
+    return () => window.clearTimeout(timer);
+  }, [testStatus]);
   const acceptMcp = useEffectEvent(async (key: string, from: string | null) => {
     if (!mcpOn || navigationLocked || mcpSaving || activeAuthKey !== from || key === from) return;
     const target = authAccounts.find(a => a.account_key === key);
@@ -3237,27 +2964,26 @@ function App() {
     >
       {isPeekMode ? (
         <button
-          aria-label="点击展开 Codex 状态浮窗"
-          className={`peek-capsule ${horizontal ? "peek-wide" : ""} peek-${activeConnectionIsApi ? "safe" : getUsageTone(peek?.usedPercent)}`}
+          aria-label="点击展开 Juice浮窗"
+          className={`peek-capsule ${horizontal ? "peek-wide" : ""} peek-${getUsageTone(peek?.usedPercent)}`}
           title="点击展开状态看板"
           type="button"
           onClick={() => void expandFloatingWindow()}
         >
           <span className="peek-grip" data-tauri-drag-region />
           <span className="peek-name">{shortName(peekName)}</span>
-          <span className="peek-label">{activeConnectionIsApi ? "API" : peek ? formatRateLimitWindowCompactLabel(peek) + "剩余" : "剩余额度"}</span>
+          <span className="peek-label">{peek ? formatRateLimitWindowCompactLabel(peek) + "剩余" : "剩余额度"}</span>
           <strong>
-            {activeConnectionIsApi ? (isConnected ? "已连接" : "未连接") : peek ? formatPercent(Math.max(0, 100 - peek.usedPercent)) : "暂无"}
+            {peek ? formatPercent(Math.max(0, 100 - peek.usedPercent)) : "暂无"}
           </strong>
-          {activeConnectionIsApi ? <small>{activeAuthAccount?.model ?? "API 模型"}</small>
-            : <ResetClock wide={horizontal} reset={peek?.resetsAt} />}
+          <ResetClock wide={horizontal} reset={peek?.resetsAt} />
         </button>
       ) : (
         <>
       <header className="topbar" data-tauri-drag-region>
         <div>
           <p className="eyebrow">
-            <span>Codex 状态</span>
+            <span>Juice</span>
             {appVersion ? (
               <button
                 className={`app-version update-${appUpdate.phase}`}
@@ -3272,7 +2998,7 @@ function App() {
                     ? `发现 v${appUpdate.version}，点击${
                         CAN_INSTALL_APP_UPDATE ? "更新" : "下载"
                       }`
-                    : appUpdate.error ?? "点击检查更新"
+                    : appUpdate.error && privacy ? "更新失败，点击重试" : appUpdate.error ?? "点击检查更新"
                 }
                 type="button"
                 onClick={() => void handleAppUpdate()}
@@ -3300,9 +3026,7 @@ function App() {
             ) : null}
           </p>
           <h1>
-            {privacy && account ? peekName : activeConnectionIsApi && activeAuthAccount
-              ? `${getAuthAccountTitle(activeAuthAccount)} · ${activeAuthAccount.model ?? "API"}`
-              : describeAccount(account)}
+            {privacy && account ? peekName : describeAccount(account)}
           </h1>
           <p className="subtitle">
             {lastSyncAt ? `${formatRelativeTime(lastSyncAt / 1000)}更新` : "等待数据"}
@@ -3356,7 +3080,7 @@ function App() {
 
       {page !== "accounts" && isTauri && (
         <button className="switch-shortcut" disabled={navigationLocked} onClick={() => navigate("accounts")}>
-          <span>{activeConnectionIsApi ? "API 独立计费" : "当前连接"}</span>
+          <span>当前连接</span>
           <strong>切换账号 ›</strong>
         </button>
       )}
@@ -3392,41 +3116,13 @@ function App() {
         </section>
       ) : null}
 
-      {completedUpdateNotice ? (
-        <section className="update-complete-banner" aria-live="polite">
-          <div className="update-complete-mark" aria-hidden="true">
-            ✓
-          </div>
-          <div className="update-complete-content">
-            <span>更新完成</span>
-            <strong>
-              {completedUpdateNotice.fromVersion
-                ? `v${completedUpdateNotice.fromVersion} → v${completedUpdateNotice.toVersion}`
-                : `已升级到 v${completedUpdateNotice.toVersion}`}
-            </strong>
-            <p>{completedUpdateNotice.notes}</p>
-          </div>
-          <div className="update-complete-actions">
-            <button
-              type="button"
-              onClick={() =>
-                void handleOpenReleaseNotes(completedUpdateNotice.toVersion)
-              }
-            >
-              完整日志
-            </button>
-            <button
-              className="icon-button"
-              aria-label="关闭更新完成提示"
-              title="关闭"
-              type="button"
-              onClick={() => setCompletedUpdateNotice(null)}
-            >
-              ×
-            </button>
-          </div>
-        </section>
-      ) : null}
+      {completedUpdateNotice && (
+        <div className="update-receipt" role="status">
+          <span>已更新至 v{completedUpdateNotice.toVersion}</span>
+          <button className="chip" onClick={() => void handleOpenReleaseNotes(completedUpdateNotice.toVersion)}>更新日志</button>
+          <button className="chip" aria-label="关闭更新提示" onClick={() => setCompletedUpdateNotice(null)}>×</button>
+        </div>
+      )}
 
       {appUpdate.phase === "downloading" ||
       appUpdate.phase === "installing" ||
@@ -3442,7 +3138,7 @@ function App() {
             </strong>
             <p>
               {appUpdate.error
-                ? appUpdate.error
+                ? privacy ? "更新失败，请重试。" : appUpdate.error
                 : appUpdate.phase === "downloading"
                     ? appUpdate.progress === null
                       ? "正在获取安装包，请保持网络连接。"
@@ -3458,7 +3154,7 @@ function App() {
         </section>
       ) : null}
 
-      {(page === "board" || (page === "accounts" && !activeAuthAccount)) && isConnected && !activeConnectionIsApi && (
+      {(page === "board" || (page === "accounts" && !activeAuthAccount)) && isConnected && (
         <button className="balance" disabled={navigationLocked} onClick={() => navigate("more")} title="查看额度详情">
           {globalPrimaryUsage.windows.map((item, i) => {
             if (!item) return null;
@@ -3474,28 +3170,6 @@ function App() {
         </button>
       )}
 
-      {page === "board" && desktopBridgeStatus ? (
-        <aside
-          className={`bridge-status bridge-status-${desktopBridgeStatus.state}`}
-          role={desktopBridgeStatus.state === "failed" ? "alert" : "status"}
-        >
-          <div>
-            <span>Codex 客户端</span>
-            <strong>
-              {desktopBridgeStatus.state === "preparing"
-                ? "正在检查聊天兼容性"
-                : desktopBridgeStatus.state === "working"
-                  ? "模型处理中"
-                  : desktopBridgeStatus.state === "retrying"
-                    ? `正在重试${desktopBridgeStatus.retryCount ? ` ${desktopBridgeStatus.retryCount}` : ""}`
-                    : desktopBridgeStatus.state === "completed"
-                      ? "处理完成"
-                      : "处理失败"}
-            </strong>
-          </div>
-          <p>{normalizeBridgeStatusMessage(desktopBridgeStatus)}</p>
-        </aside>
-      ) : null}
 
       {(page === "more" || !isConnected || displayedError) && <section className="panel connection-panel">
         <div className="action-row">
@@ -3523,14 +3197,15 @@ function App() {
         ) : null}
 
         {displayedError ? <p className="error-text">{displayedError}</p> : null}
-        {lastError && serverLogs.length > 0 ? (
+        {!privacy && lastError && serverLogs.length > 0 ? (
+          <details><summary>技术日志</summary>
           <div className="log-list compact-log">
             {serverLogs.map((line, index) => (
               <code className="log-line" key={`${line}-${index}`}>
                 {line}
               </code>
             ))}
-          </div>
+          </div></details>
         ) : null}
       </section>}
 
@@ -3554,7 +3229,7 @@ function App() {
             )}
             {authAccounts.length > 0 && (
               <button type="button" className="chip" aria-expanded={managingAccounts}
-                disabled={navigationLocked || isApiConnectionFormOpen}
+                disabled={navigationLocked}
                 onClick={() => {
                   setConfirmingDeleteAccountKey(null);
                   setManagingAccounts(!managingAccounts);
@@ -3608,22 +3283,6 @@ function App() {
             </button>
             <button
               type="button"
-              onClick={() => {
-                setApiConnectionDraft(EMPTY_API_CONNECTION_DRAFT);
-                setApiConnectionMessage(null);
-                setIsApiConnectionFormOpen((current) => !current);
-              }}
-              disabled={
-                isSavingApiConnection ||
-                Boolean(switchingAccountKey) ||
-                Boolean(deletingAccountKey) ||
-                isRestartingCodexClient
-              }
-            >
-              添加 API 连接
-            </button>
-            <button
-              type="button"
               onClick={() => void loadAuthAccounts()}
               disabled={
                 isSavingAccount ||
@@ -3638,128 +3297,13 @@ function App() {
           </div>
           )}
 
-          {isApiConnectionFormOpen ? (
-            <div className="api-connection-form">
-              <div className="api-connection-heading">
-                <div>
-                  <strong>
-                    {apiConnectionDraft.profileId ? "更新 API 连接" : "添加 API 连接"}
-                  </strong>
-                  <small>支持导入阿里云 Model Studio 两列 CSV，也可以手动填写。</small>
-                </div>
-                <label className="file-import-button">
-                  导入 CSV
-                  <input
-                    accept=".csv,text/csv"
-                    type="file"
-                    onChange={(event) => {
-                      const file = event.currentTarget.files?.[0];
-                      event.currentTarget.value = "";
-                      if (file) {
-                        void handleApiCsvSelected(file);
-                      }
-                    }}
-                  />
-                </label>
-              </div>
-              <div className="api-connection-grid">
-                <label>
-                  <span>连接名称</span>
-                  <input
-                    value={apiConnectionDraft.label}
-                    onChange={(event) =>
-                      setApiConnectionDraft((current) => ({
-                        ...current,
-                        label: event.currentTarget.value,
-                      }))
-                    }
-                  />
-                </label>
-                <label>
-                  <span>模型 ID</span>
-                  <input
-                    value={apiConnectionDraft.model}
-                    onChange={(event) =>
-                      setApiConnectionDraft((current) => ({
-                        ...current,
-                        model: event.currentTarget.value,
-                      }))
-                    }
-                  />
-                </label>
-                <label className="api-field-wide">
-                  <span>Base URL</span>
-                  <input
-                    placeholder="https://.../compatible-mode/v1"
-                    value={apiConnectionDraft.baseUrl}
-                    onChange={(event) =>
-                      setApiConnectionDraft((current) => ({
-                        ...current,
-                        baseUrl: event.currentTarget.value,
-                      }))
-                    }
-                  />
-                </label>
-                <label className="api-field-wide">
-                  <span>API Key</span>
-                  <input
-                    autoComplete="off"
-                    placeholder={
-                      apiConnectionDraft.profileId
-                        ? "留空表示沿用已保存的 Key"
-                        : "仅保存到系统凭据库"
-                    }
-                    type="password"
-                    value={apiConnectionDraft.apiKey}
-                    onChange={(event) =>
-                      setApiConnectionDraft((current) => ({
-                        ...current,
-                        apiKey: event.currentTarget.value,
-                      }))
-                    }
-                  />
-                </label>
-              </div>
-              {apiConnectionDraft.profileId ? (
-                <p className="hint">
-                  只调整模型 ID 或名称时 API Key 可以留空，保存后会自动刷新模型目录并重新加载当前连接。
-                </p>
-              ) : null}
-              <div className="action-row api-connection-actions">
-                <button
-                  className="primary"
-                  type="button"
-                  disabled={
-                    isSavingApiConnection ||
-                    !apiConnectionDraft.label.trim() ||
-                    !apiConnectionDraft.baseUrl.trim() ||
-                    !apiConnectionDraft.model.trim() ||
-                    (!apiConnectionDraft.profileId && !apiConnectionDraft.apiKey.trim())
-                  }
-                  onClick={() => void handleSaveApiConnection()}
-                >
-                  {isSavingApiConnection ? "保存中..." : "保存并测试"}
-                </button>
-                <button
-                  type="button"
-                  disabled={isSavingApiConnection}
-                  onClick={() => {
-                    setIsApiConnectionFormOpen(false);
-                    setApiConnectionDraft(EMPTY_API_CONNECTION_DRAFT);
-                  }}
-                >
-                  取消
-                </button>
-              </div>
-            </div>
-          ) : null}
 
           {accountLoginFlow ? (
             <div className="account-login-box">
               <div>
                 <strong>
                   {accountLoginFlow.targetAccountKey
-                    ? `重新登录 ${accountLoginFlow.targetAccountTitle ?? "目标账号"}`
+                    ? privacy ? "重新登录" : `重新登录 ${accountLoginFlow.targetAccountTitle ?? "目标账号"}`
                     : "等待浏览器登录"}
                 </strong>
                 <small>
@@ -3801,10 +3345,13 @@ function App() {
             </div>
           ) : null}
 
-          {authError ? <p role="alert" className="error-text">{authError}</p> : null}
-          {accountLoginMessage ? <p role="status" className="hint">{accountLoginMessage}</p> : null}
-          {codexClientRestartMessage ? (
-            <p className="hint">{codexClientRestartMessage}</p>
+          {authError ? (
+            <div role="alert" className="error-text">
+              {privacy ? (authError.includes("已自动恢复原账号") ? "切换失败，已自动恢复原账号。" : "操作失败，详情已隐藏。") : authError}
+              <button className="chip" onClick={() => setAuthError(null)}>关闭</button>
+            </div>
+          ) : !switchingAccountKey && (codexClientRestartMessage || accountLoginMessage) ? (
+            <p role="status" className="hint">{codexClientRestartMessage || (privacy ? accountLoginMessage?.replace(/“[^”]*”/g, "目标账号") : accountLoginMessage)}</p>
           ) : null}
 
           {authAccounts.length === 0 ? (
@@ -3827,7 +3374,8 @@ function App() {
                 const savedQuota = quotas.results[authAccount.account_key];
                 const quotaNeedsLogin = !isApiConnectionAccount(authAccount) &&
                   !(isActiveAccount && liveQuotaMatches) && savedQuota?.needsLogin;
-                const showRecommendation = !quotas.loading && !quotaPaused &&
+                const needsAction = isInvalid || quotaNeedsLogin;
+                const showRecommendation = !needsAction && !quotas.loading && !quotaPaused &&
                   recommended === authAccount.account_key;
 
                 return (
@@ -3851,46 +3399,23 @@ function App() {
                           </span>
                         ) : null}
                       </h3>
-                      {(managingAccounts || isApiConnectionAccount(authAccount)) && <p>
-                        {isApiConnectionAccount(authAccount)
-                          ? `API 计费 · ${authAccount.model ?? "未设置模型"} · ${
-                              privacy ? "Key 已保护" : authAccount.key_hint ?? "Key 已保护"
-                            }`
-                          : managingAccounts
-                            ? `${formatAuthPlan(authAccount.plan)} · 最近使用 ${formatUnixTime(authAccount.last_used_at)}`
-                            : formatAuthPlan(authAccount.plan)}
-                      </p>}
-                      {!isApiConnectionAccount(authAccount) && !isInvalid && (
-                        switchingAccountKey || accountLoginFlow || isStartingAccountLogin
-                          ? <p>等待账号验证…</p>
+                      {managingAccounts && <p>{formatAuthPlan(authAccount.plan)} · 最近使用 {formatUnixTime(authAccount.last_used_at)}</p>}
+                      {!isApiConnectionAccount(authAccount) && !needsAction && !isSwitching && (
+                        quotaPaused && lastLive?.key === authAccount.account_key
+                          ? <AccountQuota windows={lastLive.windows} />
                           : isActiveAccount && liveQuotaMatches
                             ? <AccountQuota windows={globalPrimaryUsage.windows} />
                             : <AccountQuota windows={savedQuota?.windows} error={savedQuota?.error} />
                       )}
-                      {(quotaNeedsLogin || isInvalid) && !isApiConnectionAccount(authAccount) && (
-                        <p className="relogin-note">
-                          登录成功后将设为当前账号{restartCodexClientAfterSwitch ? "并重启客户端" : ""}。
-                        </p>
-                      )}
-                      {isInvalid ? (
-                        <p
-                          className="account-invalid-message"
-                          title={authAccount.invalid_reason ?? undefined}
-                        >
-                          上次验证失败 · {formatUnixTime(authAccount.invalid_at)}
-                        </p>
-                      ) : null}
                     </div>
                     <div className="account-card-actions">
                       <div className="account-statuses">
                         {isActiveAccount ? (
                           <span className="status-pill tone-connected">当前</span>
                         ) : null}
-                        {isInvalid ? (
-                          <span className="status-pill tone-error">需要重新登录</span>
-                        ) : null}
+                        {needsAction && <span className="status-pill tone-error">{isApiConnectionAccount(authAccount) ? "连接异常" : "登录失效"}</span>}
                       </div>
-                      {!isActiveAccount ? (
+                      {!isActiveAccount && !needsAction ? (
                         <button
                           type="button"
                           className="chip primary switch-account"
@@ -3901,42 +3426,6 @@ function App() {
                           {isSwitching ? "切换中..." : "切换"}
                         </button>
                       ) : null}
-                      {managingAccounts && isApiConnectionAccount(authAccount) ? (
-                        <button
-                          type="button"
-                          className="chip"
-                          disabled={Boolean(testingApiConnectionKey) || isSavingApiConnection}
-                          onClick={() =>
-                            void handleTestApiConnection(authAccount.account_key)
-                          }
-                        >
-                          {testingApiConnectionKey === authAccount.account_key
-                            ? "测试中..."
-                            : "测试"}
-                        </button>
-                      ) : null}
-                      {managingAccounts && !isInvalid && isApiConnectionAccount(authAccount) ? (
-                        <button
-                          type="button"
-                          className="chip"
-                          disabled={isSavingApiConnection || Boolean(switchingAccountKey)}
-                          onClick={() => {
-                            setApiConnectionDraft({
-                              profileId: authAccount.account_key,
-                              label: getAuthAccountTitle(authAccount),
-                              apiKey: "",
-                              baseUrl: authAccount.base_url ?? "",
-                              model: authAccount.model ?? "deepseek-v4.1-flash",
-                              workspaceName: authAccount.workspace_name ?? null,
-                              workspaceId: authAccount.workspace_id ?? null,
-                            });
-                            setApiConnectionMessage(null);
-                            setIsApiConnectionFormOpen(true);
-                          }}
-                        >
-                          编辑连接
-                        </button>
-                      ) : null}
                       {isInvalid || quotaNeedsLogin ? (
                         <button
                           type="button"
@@ -3944,23 +3433,10 @@ function App() {
                           disabled={navigationLocked || isBusy}
                           onClick={() => {
                             setConfirmingDeleteAccountKey(null);
-                            if (isApiConnectionAccount(authAccount)) {
-                              setApiConnectionDraft({
-                                profileId: authAccount.account_key,
-                                label: getAuthAccountTitle(authAccount),
-                                apiKey: "",
-                                baseUrl: authAccount.base_url ?? "",
-                                model: authAccount.model ?? "deepseek-v4.1-flash",
-                                workspaceName: authAccount.workspace_name ?? null,
-                                workspaceId: authAccount.workspace_id ?? null,
-                              });
-                              setIsApiConnectionFormOpen(true);
-                            } else {
-                              void handleStartAccountLogin(authAccount.account_key);
-                            }
+                            void handleStartAccountLogin(authAccount.account_key);
                           }}
                         >
-                          {isApiConnectionAccount(authAccount) ? "编辑连接" : "重新登录"}
+                          重新登录
                         </button>
                       ) : null}
                       {managingAccounts && !isActiveAccount && isConfirmingDelete ? (
@@ -4009,10 +3485,6 @@ function App() {
           )}
 
 
-          {managingAccounts && <p className="hint">
-            Plus 与 API 连接会切换模型 provider；失败时自动恢复原连接。API Key 长期保存在系统凭据库，激活期间只写入权限受限的 provider 配置，Plus 登录保持不变。
-          </p>}
-          {apiConnectionMessage ? <p className="hint">{apiConnectionMessage}</p> : null}
         </section>
       ) : null}
 
@@ -4032,7 +3504,7 @@ function App() {
                 <span>
                   <strong>账号变更后自动重启 Codex 客户端</strong>
                   <small>
-                    添加或切换账号成功后关闭并重新打开官方客户端；新版 ChatGPT 客户端的独立登录会话可能仍需手动确认。
+                    切换前等待客户端正常退出，验证账号后重新打开。关闭此项时请先手动退出客户端。独立登录会话可能仍需确认。
                   </small>
                 </span>
               </label>
@@ -4064,7 +3536,7 @@ function App() {
               }} />
             <span><strong>Codex MCP</strong>
               <small>对话可查询账号和额度，明确请求后直接切换，可能重启 Codex。隐私模式可隐藏名称。</small>
-              {mcpMessage && <small role="status">{mcpMessage}</small>}
+              {mcpMessage && <small role="status">{privacy && !mcpMessage.startsWith("已更新") ? "MCP 配置异常" : mcpMessage}</small>}
             </span>
           </label>}
           <strong>系统通知</strong>
@@ -4082,7 +3554,8 @@ function App() {
             setTestStatus("发送中");
             try {
               await invoke("notify_quota", { title: "Codex 通知测试", body: "这是测试通知，不代表实际额度变化。" });
-              setTestStatus("已提交给系统，未看到横幅请检查通知权限。");
+              setAlertError(false);
+              setTestStatus("已提交给系统");
             } catch { setTestStatus("发送失败，请检查系统通知权限。"); }
           }}>发送测试通知</button>
           <small role="status">{testStatus}</small>
@@ -4095,23 +3568,7 @@ function App() {
           {historyRecoveryOpen ? "收起聊天记录" : "查找聊天与恢复归档"}
         </button>
       )}
-      {page === "more" && isConnected && activeConnectionIsApi ? (
-        <section className="panel api-billing-panel">
-          <div className="section-header">
-            <div>
-              <p className="section-eyebrow">用量</p>
-              <h2>API 独立计费</h2>
-            </div>
-            <span className="section-note">不使用 Plus 额度</span>
-          </div>
-          <p className="hint">
-            当前模型 {activeAuthAccount?.model ?? "未设置"}。五小时和一周额度仅适用于
-            ChatGPT 订阅；API 消耗请到对应服务商控制台查看。
-          </p>
-        </section>
-      ) : null}
-
-      {page === "more" && isConnected && !activeConnectionIsApi ? (
+      {page === "more" && isConnected ? (
         <section className="panel">
         <div className="section-header">
           <div>
@@ -4125,29 +3582,13 @@ function App() {
           <p className="warning-text">{displayedRateLimitError}</p>
         ) : null}
 
-        <div className="reset-credit-summary">
-          <div>
-            <span>可用重置次数</span>
-            <strong>
-              {resetCredits?.availableCount === null || !resetCredits
-                ? "暂无"
-                : `${resetCredits.availableCount} 次`}
-            </strong>
-          </div>
-          <p>
-            {resetCreditsError
-              ? resetCreditsError
-              : !resetCredits
-                ? "正在读取当前账号的重置次数..."
-                : resetCredits.availableCount === null
-                ? "当前账号的额度服务未提供重置次数。"
-                : resetCredits.availableCount === 0
-                  ? "当前没有可用的额度重置机会。"
-                  : resetCreditExpiration
-                    ? `最近到期 ${resetCreditExpiration}`
-                    : "额度服务未提供到期时间。"}
-          </p>
-        </div>
+        {resetCreditsError ? <small>重置次数暂时无法获取</small> :
+          resetCredits?.availableCount ? (
+            <div className="reset-credit-summary">
+              <strong>可用重置次数 {resetCredits.availableCount} 次</strong>
+              {resetCreditExpiration && <p>最近到期 {resetCreditExpiration}</p>}
+            </div>
+          ) : null}
 
         {rateLimits.length === 0 ? (
           <p className="empty-state">
@@ -4248,7 +3689,7 @@ function App() {
       {historyNotice ? (
         <section className="panel history-notice" role="alert">
           <h2>聊天记录需要检查</h2>
-          <p className="error-text">{historyNotice}</p>
+          <p className="error-text">{privacy ? "聊天保护检查异常，请检查历史记录。详情已隐藏。" : historyNotice}</p>
           <div className="action-row">
             <button type="button" disabled={!isConnected || navigationLocked}
               onClick={() => { navigate("more"); setHistoryRecoveryOpen(page !== "more" || !historyRecoveryOpen); }}>
@@ -4263,6 +3704,7 @@ function App() {
 
       {page === "more" && historyRecoveryOpen && isConnected && clientRef.current ? (
         <ThreadHistory
+          privacy={privacy}
           client={clientRef.current}
           busy={Boolean(switchingAccountKey) || Boolean(accountLoginFlow) || isStartingAccountLogin || isRestartingCodexClient}
           providerNames={Object.fromEntries([
@@ -4315,7 +3757,7 @@ function App() {
           </div>
         </div>
 
-        {threadBoardError ? <p className="error-text">{threadBoardError}</p> : null}
+        {threadBoardError ? <p className="error-text">{privacy ? "看板操作失败。" : threadBoardError}</p> : null}
 
         {visibleThreads.length === 0 ? (
           <p className="empty-state">

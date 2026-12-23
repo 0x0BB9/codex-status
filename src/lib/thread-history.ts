@@ -6,6 +6,12 @@ export type HistoryClient = {
   request<T>(method: ClientRequest["method"], params?: unknown): Promise<T>;
 };
 
+export function actionableNotice(message: string | null) {
+  if (!message || /^\d+ 条旧记录没有可读取的聊天文件，已跳过并保存索引/.test(message) ||
+      /^(切换后|客户端重启后)：已自动取消归档 \d+ 条聊天。备份：/.test(message)) return null;
+  return message;
+}
+
 export type HistoryEntry = { thread: Thread; archived: boolean };
 
 export function selectHistory(entries: HistoryEntry[], scope: string, query: string, providerNames: Record<string, string>) {

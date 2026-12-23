@@ -32,6 +32,18 @@ fn read_config(path: &Path) -> Result<DocumentMut, String> {
 }
 
 fn edit(doc: &mut DocumentMut, enable: Option<bool>, exe: &str) -> Result<bool, String> {
+    let legacy = exe.replace("/Juice.app/Contents/MacOS/", "/Codex Status Floater.app/Contents/MacOS/")
+        .replace(r"\Juice\codex-status-floater.exe", r"\Codex Status Floater\codex-status-floater.exe");
+    if legacy != exe {
+        if let Some(entry) = doc.get_mut("mcp_servers").and_then(|t| t.get_mut(NAME)) {
+            if entry.get("command").and_then(|v| v.as_str()) == Some(legacy.as_str())
+                && entry.get("args").and_then(|v| v.as_array())
+                    .is_some_and(|a| a.len() == 1 && a.get(0).and_then(|v| v.as_str()) == Some(FLAG))
+            {
+                entry["command"] = toml_edit::value(exe);
+            }
+        }
+    }
     let existing = doc.get("mcp_servers").and_then(|t| t.get(NAME));
     if let Some(entry) = existing {
         if entry.get("command").and_then(|v| v.as_str()) != Some(exe)
@@ -94,8 +106,9 @@ fn configure(enable: Option<bool>, startup: bool) -> Result<bool, String> {
     } else {
         enable
     };
+    let before = doc.to_string();
     let enabled = edit(&mut doc, enable, exe)?;
-    if enable.is_some() {
+    if enable.is_some() || doc.to_string() != before {
         let snapshot = chatgpt_config_snapshot_path()?;
         let old = match fs::read(&snapshot) {
             Ok(data) => Some(data),
@@ -258,6 +271,16 @@ pub fn serve() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn migrate_without_enabling() {
+        let mut doc = DocumentMut::new();
+        let exe = "/Applications/Juice.app/Contents/MacOS/codex-status-floater";
+        let old = exe.replace("Juice", "Codex Status Floater");
+        edit(&mut doc, Some(true), &old).unwrap();
+        edit(&mut doc, Some(false), &old).unwrap();
+        assert!(!edit(&mut doc, None, exe).unwrap());
+        assert_eq!(doc["mcp_servers"][NAME]["command"].as_str(), Some(exe));
+    }
     #[test]
     fn config_roundtrip() {
         let mut doc: DocumentMut = "[mcp_servers.other]\ncommand='other'".parse().unwrap();

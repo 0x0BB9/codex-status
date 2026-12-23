@@ -32,8 +32,8 @@ pnpm tauri:build
 常用产物位置：
 
 ```text
-src-tauri/target/release/bundle/macos/Codex Status Floater.app
-src-tauri/target/release/bundle/dmg/Codex Status Floater_0.1.0_aarch64.dmg
+src-tauri/target/release/bundle/macos/Juice.app
+src-tauri/target/release/bundle/dmg/Juice_0.1.0_aarch64.dmg
 ```
 
 如果只是本机调试包：
@@ -51,7 +51,7 @@ pnpm mac:package:adhoc
 对应产物：
 
 ```text
-src-tauri/target/release/bundle/dmg/Codex Status Floater_0.1.0_aarch64_adhoc.dmg
+src-tauri/target/release/bundle/dmg/Juice_0.1.0_aarch64_adhoc.dmg
 ```
 
 ## Windows 构建
@@ -118,7 +118,7 @@ thread-board.json
 
 如果没有 Apple Developer ID 签名和 notarization，别人第一次打开时 macOS 可能提示“无法验证开发者”。小范围测试可以发 ad-hoc 包，让对方右键 App 后选择“打开”。
 
-如果要公开分发，建议使用 Apple Developer ID 对 release 产物签名并 notarize。签名只影响 macOS 信任链，不会改变应用读取用户本机 Codex 状态的逻辑。
+如果要公开分发，建议使用 Apple Developer ID 对 release 产物签名并 notarize。签名只影响 macOS 信任链，不会改变应用读取用户本机 Juice的逻辑。
 
 Windows 未签名安装包可能触发 Microsoft Defender SmartScreen。公开分发时应配置可信代码签名证书；GitHub Actions 默认只生成未签名测试包。
 

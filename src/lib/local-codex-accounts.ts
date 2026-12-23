@@ -43,38 +43,8 @@ export type AuthStorageConfigResult = {
   config_path: string;
 };
 
-export type SaveApiConnectionParams = {
-  profileId?: string | null;
-  label: string;
-  apiKey: string;
-  baseUrl: string;
-  model: string;
-  workspaceName?: string | null;
-  workspaceId?: string | null;
-};
-
-export type ApiConnectionTestResult = {
-  modelCount: number;
-  modelFound: boolean;
-};
-
-export type DesktopBridgeStatus = {
-  state: "preparing" | "working" | "retrying" | "failed" | "completed";
-  message: string;
-  threadId?: string | null;
-  turnId?: string | null;
-  codexErrorInfo?: unknown;
-  willRetry?: boolean | null;
-  retryCount?: number | null;
-  updatedAtMs: number;
-};
-
 export async function listLocalCodexAccounts() {
   return invoke<StoredCodexRegistry>("list_local_codex_accounts");
-}
-
-export async function ensureHistoryProviderDefinitions() {
-  return invoke<boolean>("ensure_history_provider_definitions");
 }
 
 export async function ensureFileAuthCredentialsStore() {
@@ -87,10 +57,9 @@ export async function saveCurrentCodexAccount(alias?: string) {
   });
 }
 
-export async function switchLocalCodexAccount(accountKey: string, recentPath: string | null = null) {
+export async function switchLocalCodexAccount(accountKey: string) {
   return invoke<AccountSwitchResult>("switch_local_codex_account", {
     accountKey,
-    recentPath,
   });
 }
 
@@ -118,18 +87,4 @@ export async function deleteLocalCodexAccount(accountKey: string) {
 
 export async function restartCodexDesktopClient() {
   return invoke<void>("restart_codex_desktop_client");
-}
-
-export async function readDesktopBridgeStatus() {
-  return invoke<DesktopBridgeStatus | null>("read_desktop_bridge_status");
-}
-
-export async function saveApiConnectionProfile(params: SaveApiConnectionParams) {
-  return invoke<StoredCodexRegistry>("save_api_connection_profile", { params });
-}
-
-export async function testApiConnectionProfile(accountKey: string) {
-  return invoke<ApiConnectionTestResult>("test_api_connection_profile", {
-    accountKey,
-  });
 }

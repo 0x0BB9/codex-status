@@ -881,6 +881,9 @@ code {
     rgba(var(--panel-rgb), 0.96);
 }
 
+.update-receipt { display:flex; align-items:center; gap:6px; padding:6px 10px; border-radius:10px; background:rgba(var(--ok-rgb),.08); font-size:.82rem; }
+.update-receipt span { margin-right:auto; color:var(--ok); }
+.connection-panel summary { cursor:pointer; color:var(--text-muted); font-size:.8rem; }
 .update-complete-banner {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto;

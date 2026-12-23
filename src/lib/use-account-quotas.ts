@@ -15,7 +15,7 @@ export function useAccountQuotas(registry: StoredCodexRegistry | null, paused: b
   useEffect(() => {
     if (!registry || paused) {
       setLoading(false);
-      setResults({});
+      if (!registry) setResults({});
       return;
     }
     const controller = new AbortController();

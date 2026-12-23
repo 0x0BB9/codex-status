@@ -5,6 +5,7 @@ import { listThreadHistory, selectHistory, type HistoryClient, type HistoryEntry
 import { getErrorMessage } from "./lib/error-message";
 
 type Props = {
+  privacy: boolean;
   client: HistoryClient;
   busy: boolean;
   providerNames: Record<string, string>;
@@ -12,7 +13,7 @@ type Props = {
   onBusyChange: (busy: boolean) => void;
 };
 
-export function ThreadHistory({ client, busy, providerNames, onRestored, onBusyChange }: Props) {
+export function ThreadHistory({ client, busy, providerNames, onRestored, onBusyChange, privacy }: Props) {
   const [entries, setEntries] = useState<HistoryEntry[]>([]);
   const [scope, setScope] = useState("all");
   const [query, setQuery] = useState("");
@@ -94,8 +95,8 @@ export function ThreadHistory({ client, busy, providerNames, onRestored, onBusyC
       })}>确认恢复</button>
       <button type="button" onClick={() => setConfirmRestoreAll(false)}>取消</button>
     </div>}
-    {message && <p role="status" className="section-note">{message}</p>}
-    {error && <p role="alert" className="error-text">{error}</p>}
+    {message && <p role="status" className="section-note">{privacy && message.startsWith("已导出") ? "已导出到本机" : message}</p>}
+    {error && <p role="alert" className="error-text">{privacy ? "历史操作失败，详情已隐藏。" : error}</p>}
     <div className="thread-list">
       {filtered.slice(0, limit).map(({ thread, archived }) => <article className="thread-card" key={thread.id}>
         <h3>{thread.name || thread.preview.slice(0, 100) || "未命名任务"}</h3>

@@ -5,7 +5,13 @@ import ts from "typescript";
 
 const source = readFileSync(new URL("../src/lib/thread-history.ts", import.meta.url), "utf8");
 const { outputText } = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2020 } });
-const { listThreadHistory, compareThreadHistory, selectHistory } = await import(`data:text/javascript;base64,${Buffer.from(outputText).toString("base64")}`);
+const { actionableNotice, listThreadHistory, compareThreadHistory, selectHistory } = await import(`data:text/javascript;base64,${Buffer.from(outputText).toString("base64")}`);
+test("discard cached routine notices but retain genuine failures", () => {
+  assert.equal(actionableNotice("131 条旧记录没有可读取的聊天文件，已跳过并保存索引，其余 21 条已备份。"), null);
+  assert.equal(actionableNotice("切换后：已自动取消归档 2 条聊天。备份：test"), null);
+  const failure = "切换后：1 条记录暂时无法查询。已自动取消归档 2 条聊天。备份：test";
+  assert.equal(actionableNotice(failure), failure);
+});
 const entry = (id, archived = false, provider = "openai") => ({ thread: { id, modelProvider: provider, updatedAt: 1 }, archived });
 
 test("bulk restore includes only archived matches across all pages", () => {

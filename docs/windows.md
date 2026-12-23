@@ -4,7 +4,7 @@
 
 安装包已经内置官方 Codex 登录服务。接收方不需要安装 Node.js、npm、pnpm 或 Codex CLI。
 
-1. 安装并打开 Codex Status Floater。
+1. 安装并打开 Juice。
 2. 点击“登录添加账号”，在浏览器中登录第一个 ChatGPT/Codex 账号。
 3. 再次点击“登录添加账号”，在浏览器中选择第二个账号。
 4. 以后在账号卡片上点击“切换”即可。建议保持“账号变更后自动重启 Codex 客户端”开启。
