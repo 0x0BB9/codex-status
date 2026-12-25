@@ -31,7 +31,7 @@ fn read_config(path: &Path) -> Result<DocumentMut, String> {
     text.parse().map_err(|_| "配置格式错误，未修改".into())
 }
 
-fn edit(doc: &mut DocumentMut, enable: Option<bool>, exe: &str) -> Result<bool, String> {
+pub(super) fn migrate_command(doc: &mut DocumentMut, exe: &str) {
     let legacy = exe.replace("/Juice.app/Contents/MacOS/", "/Codex Status Floater.app/Contents/MacOS/")
         .replace(r"\Juice\codex-status-floater.exe", r"\Codex Status Floater\codex-status-floater.exe");
     if legacy != exe {
@@ -44,6 +44,10 @@ fn edit(doc: &mut DocumentMut, enable: Option<bool>, exe: &str) -> Result<bool, 
             }
         }
     }
+}
+
+fn edit(doc: &mut DocumentMut, enable: Option<bool>, exe: &str) -> Result<bool, String> {
+    migrate_command(doc, exe);
     let existing = doc.get("mcp_servers").and_then(|t| t.get(NAME));
     if let Some(entry) = existing {
         if entry.get("command").and_then(|v| v.as_str()) != Some(exe)
@@ -100,6 +104,9 @@ fn configure(enable: Option<bool>, startup: bool) -> Result<bool, String> {
     let exe = std::env::current_exe().map_err(|_| "无法定位浮窗")?;
     let exe = exe.to_str().ok_or("应用路径无效")?;
     let path = codex_config_path()?;
+    if startup {
+        legacy::migrate(&codex_home()?, exe, &read_registry()?)?;
+    }
     let mut doc = read_config(&path)?;
     let enable = if startup && doc.get("mcp_servers").and_then(|t| t.get(NAME)).is_none() {
         Some(true)

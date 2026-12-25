@@ -26,6 +26,7 @@ use toml_edit::{value, DocumentMut, Item, Table};
 mod history_bridge;
 mod account_quota;
 mod mcp;
+mod legacy;
 
 const MAIN_WINDOW_LABEL: &str = "main";
 #[cfg(target_os = "macos")]
@@ -1824,6 +1825,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             list_local_codex_accounts,
+            legacy::legacy_installed,
             mark_local_codex_account_invalid,
             clear_local_codex_account_invalid,
             delete_local_codex_account,

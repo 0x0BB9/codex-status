@@ -142,10 +142,10 @@ const RESTART_CODEX_CLIENT_AFTER_SWITCH_KEY =
 const APP_THEME_STORAGE_KEY = "codex-status-floater.theme";
 const LAST_RUN_APP_VERSION_KEY = "codex-status-floater.lastRunAppVersion";
 const PENDING_APP_UPDATE_KEY = "codex-status-floater.pendingAppUpdate";
-const CURRENT_RELEASE_VERSION = "0.1.34";
+const CURRENT_RELEASE_VERSION = "0.1.35";
 const CURRENT_RELEASE_NOTES = [
-  "仅支持官方 ChatGPT 账号，保留已有第三方凭据。",
-  "切换前等待客户端正常退出，切换后核对聊天记录。",
+  "清理旧版浮窗遗留的桥接路径和停用连接的明文凭据。",
+  "独立修复配置快照里的旧 MCP 路径。",
 ].join("\n");
 
 const APP_THEMES: Array<{
@@ -1262,9 +1262,11 @@ function App() {
   const [mcpOn, setMcpOn] = useState(false);
   const [mcpSaving, setMcpSaving] = useState(false);
   const [mcpMessage, setMcpMessage] = useState("");
+  const [legacyInstalled, setLegacyInstalled] = useState(false);
   useEffect(() => {
     if (!isTauri) return;
     setMcpSaving(true);
+    void invoke<boolean>("legacy_installed").then(setLegacyInstalled).catch(() => {});
     void invoke<boolean>("mcp_startup").then(setMcpOn)
       .catch(error => setMcpMessage(String(error)))
       .finally(() => setMcpSaving(false));
@@ -3537,6 +3539,7 @@ function App() {
             <span><strong>Codex MCP</strong>
               <small>对话可查询账号和额度，明确请求后直接切换，可能重启 Codex。隐私模式可隐藏名称。</small>
               {mcpMessage && <small role="status">{privacy && !mcpMessage.startsWith("已更新") ? "MCP 配置异常" : mcpMessage}</small>}
+              {legacyInstalled && <small>检测到旧版 Codex Status Floater，请只运行 Juice，避免旧版重新写入配置。</small>}
             </span>
           </label>}
           <strong>系统通知</strong>
