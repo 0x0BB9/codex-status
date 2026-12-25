@@ -25,6 +25,13 @@ if ($running.Count) {
     foreach ($p in $running) {
         if ($p.MainWindowHandle -ne 0) { [void]$p.CloseMainWindow() }
     }
+    # Codex may briefly remain resident in the tray after the first close
+    # request. Retry the normal window close only; never terminate the process.
+    Start-Sleep -Milliseconds 800
+    $remaining = @(DesktopProcesses)
+    foreach ($p in $remaining) {
+        if ($p.MainWindowHandle -ne 0) { [void]$p.CloseMainWindow() }
+    }
     $limit = [DateTime]::UtcNow.AddSeconds(20)
     while (@(DesktopProcesses).Count) {
         if ([DateTime]::UtcNow -ge $limit) { exit 42 }

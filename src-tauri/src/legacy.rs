@@ -1,7 +1,22 @@
 use super::*;
 
+#[cfg(target_os = "windows")]
+pub fn windows_legacy(mode: &str) -> Option<i32> {
+    use std::os::windows::process::CommandExt;
+    Command::new("powershell.exe")
+        .creation_flags(0x08000000)
+        .env("JUICE_CURRENT_EXE", std::env::current_exe().ok()?)
+        .env("JUICE_LEGACY_MODE", mode)
+        .args(["-NoProfile", "-NonInteractive", "-Command", include_str!("legacy-windows.ps1")])
+        .status().ok()?.code()
+}
+
 #[tauri::command]
 pub fn legacy_installed() -> bool {
+    #[cfg(target_os = "windows")]
+    if matches!(windows_legacy("migrate"), Some(10 | 11)) {
+        return true;
+    }
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };

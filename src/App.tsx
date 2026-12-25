@@ -100,6 +100,7 @@ type AppUpdateState = {
   version: string | null;
 };
 type CompletedUpdateNotice = {
+  older?: boolean;
   fromVersion: string | null;
   notes: string;
   toVersion: string;
@@ -142,10 +143,10 @@ const RESTART_CODEX_CLIENT_AFTER_SWITCH_KEY =
 const APP_THEME_STORAGE_KEY = "codex-status-floater.theme";
 const LAST_RUN_APP_VERSION_KEY = "codex-status-floater.lastRunAppVersion";
 const PENDING_APP_UPDATE_KEY = "codex-status-floater.pendingAppUpdate";
-const CURRENT_RELEASE_VERSION = "0.1.35";
+const CURRENT_RELEASE_VERSION = "0.1.36";
 const CURRENT_RELEASE_NOTES = [
-  "清理旧版浮窗遗留的桥接路径和停用连接的明文凭据。",
-  "独立修复配置快照里的旧 MCP 路径。",
+  "优化 Windows 账号切换和旧版快捷方式迁移。",
+  "同步手动登录的已保存账号，增加悬浮胶囊拖动把手。",
 ].join("\n");
 
 const APP_THEMES: Array<{
@@ -301,36 +302,35 @@ function readPendingAppUpdate(): PendingAppUpdate | null {
   }
 }
 
-function getCompletedUpdateNotice(
-  currentVersion: string,
-  hadExistingAppState: boolean,
-): CompletedUpdateNotice | null {
+function getCompletedUpdateNotice(currentVersion: string): CompletedUpdateNotice | null {
   const pendingUpdate = readPendingAppUpdate();
+  const highestKey = "juice.highestRunVersion";
+  const valid = (v: unknown): v is string => typeof v === "string" && /^\d+\.\d+\.\d+$/.test(v);
+  if (!valid(currentVersion)) return null;
+  const compare = (a: string, b: string) => {
+    const parts = b.split(".").map(Number);
+    return a.split(".").map((n, i) => Number(n) - parts[i]).find(n => n !== 0) ?? 0;
+  };
+  const previousVersion = [
+    window.localStorage.getItem(highestKey),
+    window.localStorage.getItem(LAST_RUN_APP_VERSION_KEY),
+    pendingUpdate?.fromVersion,
+  ].filter(valid).sort(compare).pop();
+  window.localStorage.setItem(highestKey, [currentVersion, previousVersion].filter(valid).sort(compare).pop()!);
   if (pendingUpdate?.toVersion === currentVersion) {
     window.localStorage.removeItem(PENDING_APP_UPDATE_KEY);
-    return pendingUpdate;
   }
-
-  const previousVersion = window.localStorage.getItem(LAST_RUN_APP_VERSION_KEY);
-  if (previousVersion && previousVersion !== currentVersion) {
+  if (previousVersion && compare(previousVersion, currentVersion) > 0) {
+    return { older: true, fromVersion: previousVersion, toVersion: currentVersion, notes: "" };
+  }
+  if (previousVersion && compare(previousVersion, currentVersion) < 0) {
+    if (pendingUpdate?.toVersion === currentVersion) return pendingUpdate;
     return {
       fromVersion: previousVersion,
       notes:
         currentVersion === CURRENT_RELEASE_VERSION
           ? CURRENT_RELEASE_NOTES
           : "新版已经安装完成，可在更新日志中查看详细变化。",
-      toVersion: currentVersion,
-    };
-  }
-
-  if (
-    !previousVersion &&
-    hadExistingAppState &&
-    currentVersion === CURRENT_RELEASE_VERSION
-  ) {
-    return {
-      fromVersion: null,
-      notes: CURRENT_RELEASE_NOTES,
       toVersion: currentVersion,
     };
   }
@@ -777,6 +777,10 @@ function isRecentlyUpdatedThread(thread: Thread) {
   return ageSeconds >= 0 && ageSeconds <= RECENT_THREAD_ACTIVITY_SECONDS;
 }
 
+function isActuallyActiveThread(thread: Thread) {
+  return thread.status.type === "active" && isRecentlyUpdatedThread(thread);
+}
+
 function getThreadStatusTone(thread: Thread) {
   const { status } = thread;
 
@@ -1206,11 +1210,6 @@ function App() {
   const clientRef = useRef<DashboardClient | null>(null);
   const appUpdateRef = useRef<Update | null>(null);
   const isCheckingForUpdateRef = useRef(false);
-  const hadExistingAppStateRef = useRef(
-    typeof window !== "undefined" &&
-      (window.localStorage.getItem(APP_THEME_STORAGE_KEY) !== null ||
-        window.localStorage.getItem(RESTART_CODEX_CLIENT_AFTER_SWITCH_KEY) !== null),
-  );
   const collapseTimerRef = useRef<number | null>(null);
   const dimTimerRef = useRef<number | null>(null);
   const lastExpandedWindowRef = useRef<FloatingWindowSnapshot | null>(null);
@@ -1528,7 +1527,7 @@ function App() {
       return false;
     }
 
-    if (threads.some(thread => thread.status.type === "active")) {
+    if (threads.some(isActuallyActiveThread)) {
       setAuthError("检测到进行中的任务，已暂停重启。请等待任务完成后手动重启客户端。");
       return false;
     }
@@ -2300,8 +2299,15 @@ function App() {
       }
       if (viaMcp) await new Promise(resolve => window.setTimeout(resolve, 3000));
       previousHistory = await listThreadHistory(currentClient);
-      if (previousHistory.some(({thread}) => thread.status.type === "active")) {
-        throw new Error("检测到进行中的任务，请等任务结束后再切换。");
+      if (previousHistory.some(({thread}) => isActuallyActiveThread(thread))) {
+        const proceed = window.confirm(
+          "检测到最近仍在活动的任务。继续切换可能中断该任务，但 Juice 会先备份聊天并在切换后核验历史。\n\n仍要继续切换吗？",
+        );
+        if (!proceed) {
+          setAccountLoginMessage(null);
+          setSwitchingAccountKey(null);
+          return;
+        }
       }
       setAccountLoginMessage("正在等待客户端安全退出…");
       let backup: { directory: string; newly_unreadable: number; protected: string[]; retained: number; variants: Record<string,string> };
@@ -2596,10 +2602,7 @@ function App() {
     void getVersion()
       .then((version) => {
         if (!disposed) {
-          const updateNotice = getCompletedUpdateNotice(
-            version,
-            hadExistingAppStateRef.current,
-          );
+          const updateNotice = getCompletedUpdateNotice(version);
           setAppVersion(version);
           setCompletedUpdateNotice(updateNotice);
           window.localStorage.setItem(LAST_RUN_APP_VERSION_KEY, version);
@@ -2821,6 +2824,20 @@ function App() {
     activeAuthAccount?.email?.toLowerCase() === account.email.toLowerCase() &&
     !rateLimitError && globalPrimaryUsage.windows.some(Boolean);
   const quotaPaused = Boolean(switchingAccountKey || accountLoginFlow || isStartingAccountLogin);
+  const liveEmail = account?.type === "chatgpt" ? account.email : null;
+  useEffect(() => {
+    if (!isTauri || !isConnected || navigationLocked || !liveEmail || !authRegistry ||
+        activeAuthAccount?.email?.toLowerCase() === liveEmail.toLowerCase()) return;
+    let cancelled = false;
+    void invoke<StoredCodexRegistry | null>("reconcile_external_login", {
+      email: liveEmail, previous: activeAuthKey,
+    }).then(registry => {
+      if (!cancelled && registry) setAuthRegistry(registry);
+    }).catch(() => {
+      // Login may still be writing credentials. Retry on the next account refresh.
+    });
+    return () => { cancelled = true; };
+  }, [isTauri, isConnected, navigationLocked, liveEmail, authRegistry, activeAuthAccount, activeAuthKey, lastSyncAt]);
   const quotas = useAccountQuotas(authRegistry, quotaPaused,
     !liveQuotaMatches && !isBusy);
   const { ordered, recommended } = rankAccounts(authAccounts, activeAuthKey, quotas.results);
@@ -2972,7 +2989,18 @@ function App() {
           type="button"
           onClick={() => void expandFloatingWindow()}
         >
-          <span className="peek-grip" data-tauri-drag-region />
+          <span
+            aria-label="拖动 Juice 悬浮窗"
+            className="peek-grip"
+            data-tauri-drag-region
+            onClick={(event) => {
+              event.stopPropagation();
+            }}
+            role="button"
+            tabIndex={0}
+          >
+            拖
+          </span>
           <span className="peek-name">{shortName(peekName)}</span>
           <span className="peek-label">{peek ? formatRateLimitWindowCompactLabel(peek) + "剩余" : "剩余额度"}</span>
           <strong>
@@ -3120,7 +3148,9 @@ function App() {
 
       {completedUpdateNotice && (
         <div className="update-receipt" role="status">
-          <span>已更新至 v{completedUpdateNotice.toVersion}</span>
+          <span>{completedUpdateNotice.older
+            ? `当前 v${completedUpdateNotice.toVersion} 低于曾用的 v${completedUpdateNotice.fromVersion}，请检查启动快捷方式。`
+            : `已更新至 v${completedUpdateNotice.toVersion}`}</span>
           <button className="chip" onClick={() => void handleOpenReleaseNotes(completedUpdateNotice.toVersion)}>更新日志</button>
           <button className="chip" aria-label="关闭更新提示" onClick={() => setCompletedUpdateNotice(null)}>×</button>
         </div>
@@ -3539,7 +3569,7 @@ function App() {
             <span><strong>Codex MCP</strong>
               <small>对话可查询账号和额度，明确请求后直接切换，可能重启 Codex。隐私模式可隐藏名称。</small>
               {mcpMessage && <small role="status">{privacy && !mcpMessage.startsWith("已更新") ? "MCP 配置异常" : mcpMessage}</small>}
-              {legacyInstalled && <small>检测到旧版 Codex Status Floater，请只运行 Juice，避免旧版重新写入配置。</small>}
+              {legacyInstalled && <small>检测到旧版 Codex Status Floater 或旧入口。请只启动 Juice。{IS_WINDOWS && "如已固定旧版，请取消固定并重新固定 Juice。"}</small>}
             </span>
           </label>}
           <strong>系统通知</strong>

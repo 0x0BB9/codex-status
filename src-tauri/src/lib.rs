@@ -1197,6 +1197,41 @@ fn list_local_codex_accounts() -> Result<StoredCodexRegistry, String> {
     read_registry()
 }
 
+#[tauri::command]
+fn reconcile_external_login(email: String, previous: Option<String>) -> Result<Option<StoredCodexRegistry>, String> {
+    let mut registry = read_registry()?;
+    if registry.active_account_key != previous {
+        return Ok(Some(registry));
+    }
+    if active_account_is_api(&registry) {
+        return Ok(None);
+    }
+    let auth = read_auth_file(&active_auth_path()?)?;
+    let Some(payload) = jwt_payload(value_string(&auth, &["tokens", "id_token"])) else {
+        return Ok(None);
+    };
+    if email.is_empty() || !payload["email"].as_str().is_some_and(|e| e.eq_ignore_ascii_case(&email)) {
+        return Ok(None);
+    }
+    let account = derive_account_from_auth(&auth, &registry, None)?;
+    let key = account.account_key.clone();
+    if previous.as_ref() == Some(&key) || !registry.accounts.iter().any(|saved| {
+        !is_api_connection(saved) && saved.account_key == key &&
+        saved.chatgpt_account_id == account.chatgpt_account_id &&
+        saved.email.as_deref().is_some_and(|e| e.eq_ignore_ascii_case(&email)) &&
+        saved.chatgpt_user_id.as_ref().is_none_or(|id| payload["sub"].as_str() == Some(id.as_str()))
+    }) {
+        return Ok(None);
+    }
+    write_json_file(&account_auth_path(&key)?, &auth)?;
+    upsert_account(&mut registry, account);
+    set_account_invalid_state(&mut registry, &key, None)?;
+    registry.active_account_key = Some(key);
+    registry.active_account_activated_at_ms = Some(now_unix_millis());
+    write_registry(&registry)?;
+    Ok(Some(registry))
+}
+
 fn set_account_invalid_state(
     registry: &mut StoredCodexRegistry,
     account_key: &str,
@@ -1468,11 +1503,20 @@ fn juice_switch_roundtrip() {
     fs::create_dir(home.join("sessions")).unwrap();
     fs::write(&chat,b"fixture").unwrap();
     for id in ["a","b"] {
-        let auth = serde_json::json!({"tokens":{"account_id":id,"access_token":"fixture"}});
+        let payload = base64url_encode(&serde_json::json!({"email":format!("{id}@example.org")}).to_string());
+        let auth = serde_json::json!({"tokens":{"account_id":id,"access_token":"fixture","id_token":format!("x.{payload}.x")}});
         write_json_file(&active_auth_path().unwrap(),&auth).unwrap();
         save_current_codex_account(None).unwrap();
     }
-    for id in ["a","b","a"] {
+    let previous = Some("local::b".to_string());
+    let external = read_auth_file(&account_auth_path("local::a").unwrap()).unwrap();
+    write_json_file(&active_auth_path().unwrap(), &external).unwrap();
+    assert!(reconcile_external_login("b@example.org".into(), previous.clone()).unwrap().is_none());
+    assert_eq!(read_registry().unwrap().active_account_key, previous);
+    let synced = reconcile_external_login("a@example.org".into(), previous).unwrap().unwrap();
+    assert_eq!(synced.active_account_key.as_deref(), Some("local::a"));
+    assert_eq!(read_auth_file(&active_auth_path().unwrap()).unwrap(), external);
+    for id in ["b","a","b","a"] {
         let key = format!("local::{id}");
         switch_local_codex_account(key.clone()).unwrap();
         assert_eq!(read_auth_file(&active_auth_path().unwrap()).unwrap()["tokens"]["account_id"],id);
@@ -1743,7 +1787,7 @@ fn windows_desktop(mode: &str) -> Result<bool, String> {
     match status.code() {
         Some(0) => {},
         Some(10) if mode == "close" => return Ok(true),
-        Some(42) => return Err("请等待任务完成并从托盘完全退出客户端，未强制关闭。".into()),
+        Some(42) => return Err("Windows Codex 客户端仍在运行，未能安全退出。请从托盘退出 Codex 后重试切换；为保护聊天记录，Juice 不会强制结束进程。".into()),
         Some(43) => return Err("无法确认官方客户端路径，请检查 Windows 安装或手动退出。".into()),
         _ => return Err("Windows 客户端操作失败，请检查客户端是否运行。".into()),
     }
@@ -1788,6 +1832,18 @@ pub fn run() {
         mcp::serve();
         return;
     }
+    #[cfg(target_os = "windows")]
+    if legacy::windows_legacy("check") == Some(10) {
+        // The original instance owns the shared app lock. Never stop it mid-switch.
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn MessageBoxW(hwnd: usize, text: *const u16, title: *const u16, flags: u32) -> i32;
+        }
+        let message: Vec<u16> = "旧版 Codex Status Floater 正在运行。请从托盘退出旧版，再打开 Juice。\0".encode_utf16().collect();
+        let title: Vec<u16> = "Juice\0".encode_utf16().collect();
+        unsafe { MessageBoxW(0, message.as_ptr(), title.as_ptr(), 0x30); }
+        return;
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
             show_main_window(app);
@@ -1825,6 +1881,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             list_local_codex_accounts,
+            reconcile_external_login,
             legacy::legacy_installed,
             mark_local_codex_account_invalid,
             clear_local_codex_account_invalid,
