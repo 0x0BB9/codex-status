@@ -49,7 +49,7 @@ try {
         if ($case[0] -eq 'legacy-custom') { $env:JUICE_CURRENT_EXE=Join-Path $root 'custom.exe' }
         $target = if ($case[0].StartsWith('legacy-')) { $legacy } else { $desktop }
         $wrapper = Join-Path $root 'case.ps1'
-        Set-Content -LiteralPath $wrapper -Value ($mock + "`n. '$target'")
+        Set-Content -LiteralPath $wrapper -Value ($mock + "`n. '$target'`nexit `$LASTEXITCODE")
         & pwsh -NoProfile -NonInteractive -File $wrapper
         if ($LASTEXITCODE -ne $case[2]) { throw "$($case[0]): expected $($case[2]), got $LASTEXITCODE" }
         Write-Output "PASS $($case[0]) exit=$LASTEXITCODE (mocked OS; no real client)"
