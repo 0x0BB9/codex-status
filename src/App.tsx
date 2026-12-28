@@ -1,3 +1,4 @@
+import { getNearestMonitor } from "./lib/window-monitor";
 import { createPortal } from "react-dom";
 import {
   startTransition,
@@ -528,32 +529,6 @@ function clamp(value: number, min: number, max: number) {
   return Math.min(Math.max(value, min), max);
 }
 
-function getNearestMonitor(
-  position: PhysicalPosition,
-  width: number,
-  height: number,
-  monitors: MonitorInfo[],
-) {
-  const centerX = position.x + width / 2;
-  const centerY = position.y + height / 2;
-
-  return monitors.reduce<MonitorInfo | null>((nearest, monitor) => {
-    if (!nearest) {
-      return monitor;
-    }
-
-    const monitorCenterX = monitor.workArea.position.x + monitor.workArea.size.width / 2;
-    const monitorCenterY = monitor.workArea.position.y + monitor.workArea.size.height / 2;
-    const nearestCenterX = nearest.workArea.position.x + nearest.workArea.size.width / 2;
-    const nearestCenterY = nearest.workArea.position.y + nearest.workArea.size.height / 2;
-    const monitorDistance =
-      (centerX - monitorCenterX) ** 2 + (centerY - monitorCenterY) ** 2;
-    const nearestDistance =
-      (centerX - nearestCenterX) ** 2 + (centerY - nearestCenterY) ** 2;
-
-    return monitorDistance < nearestDistance ? monitor : nearest;
-  }, null);
-}
 
 async function snapWindowToScreenEdge(appWindow: AppWindow) {
   const [position, size, monitors] = await Promise.all([

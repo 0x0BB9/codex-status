@@ -35,7 +35,32 @@ jobs:
           cache-on-failure: true
           workspaces: src-tauri
       - run: pnpm install --frozen-lockfile
+      # Use the upstream registry on hosted runners; keep the local mirror config intact.
+      - name: Use crates.io for Windows CI
+        shell: bash
+        run: rm .cargo/config.toml
+      - name: Test Windows paths with mocked OS only
+        run: |
+          New-Item -ItemType Directory -Force windows-evidence | Out-Null
+          ./scripts/windows-path-tests.ps1 | Tee-Object windows-evidence/path-tests.txt
+      - name: Run Windows JavaScript regression tests
+        run: node --test tests/*.test.mjs
+      - name: Prepare Windows test sidecar
+        run: pnpm prepare:codex-sidecar
+      - name: Run Windows Rust regression tests
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib
       - run: pnpm windows:build
+      - name: Verify Windows installers and isolated installed process
+        env:
+          JUICE_CI_HOSTED: ${{ runner.environment }}
+        run: ./scripts/windows-package-check.ps1
+      - name: Preserve Windows verification logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-verification-logs
+          if-no-files-found: warn
+          path: windows-evidence/
       - uses: actions/upload-artifact@v4
         with:
           name: release-windows
