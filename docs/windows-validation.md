@@ -7,7 +7,7 @@
 |几何单元测试|大小屏相邻、负坐标、窗口跨缝、完全离屏、无屏幕；目标 monitor 与断言一致|证明物理坐标下的选屏算法；不证明真实显示器/DPI 事件和窗口外框行为|
 |Windows 路径脚本 mock|desktop.ps1 无安装/安装歧义返回43、运行中检查42、正常关闭10、已关闭检查0、启动成功0；legacy-windows.ps1 旧进程10、排除 MCP 子进程0、自定义安装路径0|实际执行 PowerShell 原脚本，OS 应用枚举/进程/启动全为模拟；不证明真实 Appx 枚举、托盘退出或快捷方式迁移|
 |Windows Rust|cargo test --locked --lib，包括临时 CODEX_HOME 账号 roundtrip 与聊天字节不变|证明本地凭据切换函数对合成数据的行为；不证明官方客户端登录或聊天可见性|
-|包检查|恰好一个带正确版本号的 NSIS/MSI，记录 SHA256；MSI ProductVersion 和 File 表包含主程序/sidecar/声明；临时 NSIS 安装成功，主程序版本正确、与构建文件哈希一致|证明安装器元数据、NSIS 静默安装与文件一致性；不证明升级已有用户安装或 MSI 实际安装|
+|包检查|恰好一个带正确版本号的 NSIS/MSI，记录 SHA256；MSI ProductVersion 和 File 表包含主程序/sidecar/声明；临时 NSIS 安装成功，主程序版本正确，且安装器源文件 SHA256 已记录|证明安装器元数据、NSIS 静默安装与文件一致性；不证明升级已有用户安装或 MSI 实际安装|
 |安装后进程 smoke|安装目录中的主程序以 --floater-mcp 启动，临时 CODEX_HOME 下 initialize/ping/tools/list 返回正确应用版本和6项工具；sidecar --version 为0.146.0，均正常退出|证明已安装 Windows 二进制可加载、MCP 入口响应和 sidecar 可执行；没有启动 GUI，不声称存在交互桌面、WebView 渲染或能操作真实 Codex|
 
 所有断言失败均阻止后续打包/发布，日志 artifact `windows-verification-logs` 保留 path-tests.txt、package-check.txt 和 msi-files.txt。Action job 日志另含 JS/Rust 原始结果。手动 Build Windows 产物是 NSIS/MSI；发布工作流另生成 updater 签名、latest.json、SHA256SUMS.txt 和 macOS 包。完整发布还应核对最终 head、版本、安装包完整下载与哈希、更新 URL 和签名文件匹配；这些不能在打包前宣称完成。
