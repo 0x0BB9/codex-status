@@ -1,0 +1,5 @@
+{
+  "identifier": "quota",
+  "windows": ["quota-popup"],
+  "permissions": ["core:window:allow-destroy"]
+}

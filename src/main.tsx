@@ -54,6 +54,12 @@ window.addEventListener("unhandledrejection", (event) => {
 });
 
 async function bootstrap() {
+  if (location.search.includes("quota=") && "__TAURI_INTERNALS__" in window &&
+      (await import("@tauri-apps/api/window")).getCurrentWindow().label === "quota-popup") {
+    const { QuotaPopup } = await import("./QuotaPopup");
+    ReactDOM.createRoot(rootElement).render(<QuotaPopup />);
+    return;
+  }
   // Dynamic import lets the startup guard catch errors raised while App is loaded.
   const { default: App } = await import("./App");
   ReactDOM.createRoot(rootElement).render(

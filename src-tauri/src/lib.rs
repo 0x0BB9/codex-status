@@ -739,6 +739,21 @@ async fn limited_json(mut response: reqwest::Response) -> Result<Value, String> 
 }
 
 #[tauri::command]
+fn show_quota_popup(app: AppHandle, remaining: f64, reset: i64, preview: bool) -> Result<(), String> {
+    if !remaining.is_finite() || !(0.0..=100.0).contains(&remaining) {
+        return Err("额度无效".into());
+    }
+    let url = format!("index.html?quota={remaining}&reset={reset}&preview={preview}");
+    if let Some(window) = app.get_webview_window("quota-popup") {
+        return window.eval(format!("location.replace('{url}')")).map_err(|e| e.to_string());
+    }
+    tauri::WebviewWindowBuilder::new(&app, "quota-popup", tauri::WebviewUrl::App(url.into()))
+        .title("Juice 额度提醒").inner_size(506., 284.).center().decorations(false)
+        .resizable(false).always_on_top(true).focused(false).skip_taskbar(true)
+        .build().map(|_| ()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn notify_quota(app: AppHandle, title: String, body: String) -> Result<(), String> {
     use tauri_plugin_notification::NotificationExt;
     app.notification()
@@ -1893,6 +1908,7 @@ pub fn run() {
             close_desktop_for_switch,
             read_codex_reset_credits,
             notify_quota,
+            show_quota_popup,
             mcp::mcp_config,
             mcp::mcp_startup,
             mcp::mcp_exchange,

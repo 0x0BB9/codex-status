@@ -8,7 +8,8 @@ export function checkQuota(old: Sample | undefined, item: RateLimitWindow, activ
   const remaining = Math.max(0, Math.min(100, 100 - item.usedPercent));
   const renewed = old && old.reset <= now && reset > old.reset;
   const sample = { reset, remaining, threshold: renewed ? 100 : old?.threshold ?? 100 };
-  const level = remaining <= 5 ? 5 : remaining <= 10 ? 10 : 100;
+  const level = remaining <= 5 ? 5 : remaining <= 10 ? 10 :
+    item.windowDurationMins === 300 && remaining <= 20 ? 20 : 100;
   if (active && level < sample.threshold) {
     sample.threshold = level;
     return { sample, alert: "low" };

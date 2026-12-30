@@ -2029,8 +2029,26 @@ code {
 .account-card .relogin-note { font-size: .75rem; }
 .account-panel .section-header { flex-wrap: wrap; }
 .account-actions button { padding: 6px 9px; font-size: .85rem; }
-.board-panel .toolbar { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 8px; }
+.shell.floating-expanded:has(.board-panel) { padding-right: 24px; }
+.board-panel .toolbar { display: grid; grid-template-columns: minmax(0,1fr) 28%; gap: 8px; }
 .board-panel .toolbar input { min-width: 0; }
+.board-panel, .board-panel .thread-group, .board-panel .thread-topline > div:first-child,
+.board-panel .thread-list, .board-panel .thread-card { min-width: 0; }
+.board-panel .thread-group, .board-panel .thread-card { grid-template-columns: minmax(0,1fr); gap: 0; }
+.board-panel .toolbar select { width: 100%; min-width: 0; }
+.board-panel .section-header, .board-panel .thread-topline, .board-panel .thread-footer {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+}
+.board-panel .thread-topline > div:first-child { flex: 1; }
+.board-panel .thread-card h3 { max-width: none; margin: 0; }
+.board-panel .thread-meta { margin: 2px 0 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.board-panel .thread-footer { justify-content: flex-start; flex-wrap: wrap; margin-top: 6px; }
+.board-panel .thread-footer .link-button { margin-left: auto; width: auto; }
+.board-panel .filter-row { display: flex; flex-wrap: wrap; }
+.board-panel .thread-group-header, .board-panel .board-chip-row { overflow-wrap: anywhere; }
+.board-panel .thread-board-editor small { grid-column: 1 / -1; }
 .board-panel .filter-row { grid-column: 1 / -1; }
 .dock {
   position: fixed;

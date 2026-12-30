@@ -1086,10 +1086,6 @@ function getThreadBoardMetadata(
 function getBoardChips(metadata: ThreadBoardMetadata) {
   const chips: Array<{ className: string; label: string }> = [];
 
-  if (metadata.pinned) {
-    chips.push({ className: "board-chip pinned", label: "关注" });
-  }
-
   if (metadata.project) {
     chips.push({ className: "board-chip project", label: `项目 ${metadata.project}` });
   }
@@ -1109,10 +1105,6 @@ function getBoardChips(metadata: ThreadBoardMetadata) {
   }
 
   return chips;
-}
-
-function hasBoardDetails(metadata: ThreadBoardMetadata) {
-  return getBoardChips(metadata).length > 0 || Boolean(metadata.note);
 }
 
 function isEmptyBoardMetadata(metadata: ThreadBoardMetadata) {
@@ -2889,6 +2881,7 @@ function App() {
   }, [mcpOn]);
   const [alerts, setAlerts] = useState(() => ({
     low: localStorage.getItem("quota.low") !== "false",
+    popup: localStorage.getItem("quota.popup") !== "false",
     reset: localStorage.getItem("quota.reset") !== "false",
   }));
   const [alertError, setAlertError] = useState(false);
@@ -2912,8 +2905,13 @@ function App() {
         const data = JSON.stringify(next.sample);
         if (raw !== data) localStorage.setItem(key, data);
         if (!next.alert || !(next.alert === "low" ? alerts.low : alerts.reset)) continue;
+        if (next.alert === "low" && alerts.popup && item.windowDurationMins === 300) {
+          void invoke("show_quota_popup", { remaining: next.sample.remaining, reset: next.sample.reset, preview: false })
+            .catch(() => setTestStatus("弹窗显示失败，请检查系统通知。"));
+        }
         void invoke("notify_quota", {
-          title: next.alert === "low" ? "Codex 额度不足" : "Codex 额度已重置",
+          title: next.alert === "reset" ? "Codex 额度已重置" :
+            item.windowDurationMins === 300 ? "Juice · 五小时额度仅剩 " + formatPercent(next.sample.remaining) : "Codex 额度不足",
           body: (privacy ? "账号" + (authRegistry.accounts.indexOf(entry) + 1) : shortName(getAuthAccountTitle(entry))) + " · " + formatRateLimitWindowCompactLabel(item)
             + "剩余 " + formatPercent(next.sample.remaining),
         }).then(() => setAlertError(false)).catch(() => setAlertError(true));
@@ -3548,14 +3546,14 @@ function App() {
             </span>
           </label>}
           <strong>系统通知</strong>
-          {(["low", "reset"] as const).map(kind => (
+          {(["low", "popup", "reset"] as const).map(kind => (
             <label className="switch-row" key={kind}>
               <input type="checkbox" checked={alerts[kind]} onChange={event => {
                 const enabled = event.currentTarget.checked;
                 localStorage.setItem("quota." + kind, String(enabled));
                 setAlerts(old => ({ ...old, [kind]: enabled }));
               }} />
-              <span>{kind === "low" ? "当前账号剩余 10% 和 5% 时提醒" : "其他账号额度重置并恢复后提醒"}</span>
+              <span>{kind === "popup" ? "五小时额度低时同时显示置顶弹窗（12 秒后关闭）" : kind === "low" ? "当前账号五小时额度剩余 20%、10%、5% 时提醒，其他额度在 10%、5% 时提醒" : "其他账号额度重置并恢复后提醒"}</span>
             </label>
           ))}
           <button className="chip" disabled={testStatus === "发送中"} onClick={async () => {
@@ -3566,6 +3564,9 @@ function App() {
               setTestStatus("已提交给系统");
             } catch { setTestStatus("发送失败，请检查系统通知权限。"); }
           }}>发送测试通知</button>
+          <button className="chip" onClick={() => void invoke("show_quota_popup", {
+            remaining: 20, reset: Math.floor(Date.now()/1000)+5160, preview: true,
+          }).catch(() => setTestStatus("弹窗预览失败"))}>预览额度弹窗</button>
           <small role="status">{testStatus}</small>
           {alertError && <small>通知发送失败，请检查系统通知权限。</small>}
         </section>
@@ -3797,7 +3798,7 @@ function App() {
                     >
                       <div className="thread-topline">
                         <div>
-                          <h3>{getThreadLabel(thread)}</h3>
+                          <h3 title={getThreadLabel(thread)}>{getThreadLabel(thread)}</h3>
                           <p className="thread-meta">
                             {shortenPath(thread.cwd)} / {thread.modelProvider} /{" "}
                             {String(thread.source)}
@@ -3820,13 +3821,10 @@ function App() {
                           >
                             {metadata.pinned ? "★" : "☆"}
                           </button>
-                          <div className={`status-pill tone-${threadTone}`}>
-                            {getThreadStatusText(thread)}
-                          </div>
                         </div>
                       </div>
 
-                      {hasBoardDetails(metadata) ? (
+                      {boardChips.length || metadata.note ? (
                         <div className="board-chip-row">
                           {boardChips.map((chip) => (
                             <span className={chip.className} key={chip.label}>
@@ -3841,6 +3839,7 @@ function App() {
 
                       {isEditingBoard ? (
                         <div className="thread-board-editor">
+                          {thread.cliVersion && <small>Codex 版本：{thread.cliVersion}</small>}
                           <label>
                             备注
                             <input
@@ -3917,8 +3916,8 @@ function App() {
                       ) : null}
 
                       <div className="thread-footer">
+                        <div className={`status-pill tone-${threadTone}`}>{getThreadStatusText(thread)}</div>
                         <span>{formatRelativeTime(thread.updatedAt)}</span>
-                        <span>{thread.cliVersion}</span>
                         <button
                           className="link-button"
                           type="button"
