@@ -14,7 +14,17 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  check-notes:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check release notes before building
+        run: |
+          notes=".github/release-notes/v$(node -p "require('./package.json').version").md"
+          test -s "$notes" || { echo "::error::Missing release notes: $notes"; exit 1; }
+
   build-windows:
+    needs: check-notes
     runs-on: windows-latest
     env:
       TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -72,6 +82,7 @@ jobs:
             src-tauri/target/release/bundle/msi/*.msi.sig
 
   build-macos:
+    needs: check-notes
     runs-on: macos-latest
     env:
       TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
