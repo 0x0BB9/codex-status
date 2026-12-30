@@ -754,6 +754,19 @@ fn show_quota_popup(app: AppHandle, remaining: f64, reset: i64, preview: bool) -
 }
 
 #[tauri::command]
+fn app_update_installable() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        return std::env::current_exe()
+            .ok()
+            .and_then(|path| path.to_str().map(|value| value.starts_with("/Applications/")))
+            .unwrap_or(false);
+    }
+    #[cfg(not(target_os = "macos"))]
+    true
+}
+
+#[tauri::command]
 fn notify_quota(app: AppHandle, title: String, body: String) -> Result<(), String> {
     use tauri_plugin_notification::NotificationExt;
     app.notification()
@@ -1909,6 +1922,7 @@ pub fn run() {
             read_codex_reset_credits,
             notify_quota,
             show_quota_popup,
+            app_update_installable,
             mcp::mcp_config,
             mcp::mcp_startup,
             mcp::mcp_exchange,
