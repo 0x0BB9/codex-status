@@ -144,7 +144,7 @@ const RESTART_CODEX_CLIENT_AFTER_SWITCH_KEY =
 const APP_THEME_STORAGE_KEY = "codex-status-floater.theme";
 const LAST_RUN_APP_VERSION_KEY = "codex-status-floater.lastRunAppVersion";
 const PENDING_APP_UPDATE_KEY = "codex-status-floater.pendingAppUpdate";
-const CURRENT_RELEASE_VERSION = "0.1.36";
+const CURRENT_RELEASE_VERSION = "0.1.38";
 const CURRENT_RELEASE_NOTES = [
   "优化 Windows 账号切换和旧版快捷方式迁移。",
   "同步手动登录的已保存账号，增加悬浮胶囊拖动把手。",
