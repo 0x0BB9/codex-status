@@ -144,7 +144,7 @@ const RESTART_CODEX_CLIENT_AFTER_SWITCH_KEY =
 const APP_THEME_STORAGE_KEY = "codex-status-floater.theme";
 const LAST_RUN_APP_VERSION_KEY = "codex-status-floater.lastRunAppVersion";
 const PENDING_APP_UPDATE_KEY = "codex-status-floater.pendingAppUpdate";
-const CURRENT_RELEASE_VERSION = "0.1.39";
+const CURRENT_RELEASE_VERSION = "0.1.40";
 const CURRENT_RELEASE_NOTES = [
   "优化 Windows 账号切换和旧版快捷方式迁移。",
   "同步手动登录的已保存账号，增加悬浮胶囊拖动把手。",
@@ -1976,13 +1976,17 @@ function App() {
       return;
     }
 
-    if (IS_MACOS && !(await invoke<boolean>("app_update_installable"))) {
+    if (IS_MACOS) {
+      try {
+        await invoke("app_update_installable");
+      } catch (error) {
       setAppUpdate((current) => ({
         ...current,
         phase: "error",
-        error: "当前应用不是从 /Applications 启动，无法安全更新。请先把 Juice.app 移入应用程序后重新打开。",
+        error: getErrorMessage(error, "当前应用无法安全更新，请先移入 /Applications 后重试。"),
       }));
       return;
+      }
     }
 
     let downloaded = 0;
@@ -3220,6 +3224,16 @@ function App() {
               </code>
             ))}
           </div></details>
+        ) : null}
+        {isTauri ? (
+          <button type="button" className="chip" onClick={async () => {
+            try {
+              const path = await invoke<string>("export_diagnostic_log");
+              setLastError(`诊断日志已导出：${path}`);
+            } catch (error) {
+              setLastError(getErrorMessage(error, "诊断日志导出失败。"));
+            }
+          }}>导出诊断日志</button>
         ) : null}
       </section>}
 

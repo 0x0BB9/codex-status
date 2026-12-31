@@ -754,16 +754,24 @@ fn show_quota_popup(app: AppHandle, remaining: f64, reset: i64, preview: bool) -
 }
 
 #[tauri::command]
-fn app_update_installable() -> bool {
+fn app_update_installable() -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        return std::env::current_exe()
+        let path = std::env::current_exe()
             .ok()
-            .and_then(|path| path.to_str().map(|value| value.starts_with("/Applications/")))
-            .unwrap_or(false);
+            .ok_or_else(|| "无法确定当前应用路径。".to_string())?;
+        let path = path.to_str().ok_or_else(|| "当前应用路径无效。".to_string())?;
+        if !path.starts_with("/Applications/") {
+            return Err("当前应用不是从 /Applications 启动。请先把 Juice.app 移入应用程序后重新打开。".into());
+        }
+        let dir = std::path::Path::new("/Applications");
+        if std::fs::metadata(dir).is_err() {
+            return Err("无法访问 /Applications。".into());
+        }
+        return Ok(());
     }
     #[cfg(not(target_os = "macos"))]
-    true
+    Ok(())
 }
 
 #[tauri::command]
@@ -1508,6 +1516,21 @@ fn log_app_error(scope: String, message: String) -> Result<(), String> {
     write_private_file(&path, &content)
 }
 
+#[tauri::command]
+fn export_diagnostic_log() -> Result<String, String> {
+    let source = floater_state_dir()?.join("app-errors.log");
+    let content = fs::read(&source).unwrap_or_default();
+    let directory = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .map(|home| home.join("Downloads"))
+        .filter(|path| path.is_dir())
+        .unwrap_or_else(std::env::temp_dir);
+    fs::create_dir_all(&directory).map_err(|e| format!("无法创建导出目录：{e}"))?;
+    let path = directory.join(format!("Juice-diagnostic-{}.log", now_unix_millis()));
+    write_private_file(&path, &content)?;
+    Ok(path.display().to_string())
+}
+
 #[cfg(test)]
 #[test]
 fn juice_switch_roundtrip() {
@@ -1929,6 +1952,7 @@ pub fn run() {
             account_quota::read_saved_account_quota,
             list_thread_board_metadata,
             log_app_error,
+            export_diagnostic_log,
             export_thread_history,
             backup_thread_history,
             verify_thread_content,
